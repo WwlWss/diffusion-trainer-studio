@@ -724,9 +724,12 @@ class NetworkTrainer:
             if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
                 raise ValueError("Unsupported Direct Trainer final Admission status.")
 
-        if (getattr(args, "sd3_reproducible", False) is not sd3_reproducible
-                or sd3_experiment != (sd3_order is not None)):
-            raise ValueError("SD3 execution mode changed during dataset preparation.")
+        if parameter_policy_train_type == "sd3-lora":
+            if (getattr(args, "sd3_reproducible", False) is not sd3_reproducible
+                    or sd3_experiment != (sd3_order is not None)):
+                raise ValueError("SD3 execution mode changed during dataset preparation.")
+        elif getattr(args, "sd3_reproducible", False) is not False:
+            raise ValueError("sd3_reproducible requires admitted SD3 Component Full-BF16.")
 
         # acceleratorを準備する
         logger.info("preparing accelerator")
