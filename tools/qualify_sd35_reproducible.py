@@ -168,6 +168,21 @@ def _d0_tensor(item, shape, step=None, *, zero_init=False):
                  "D0 tensor device, dtype, shape or values")
 
 
+def _d0_group(group, muon, step):
+    """Bind all optimizer options, including the final resumed step with no successor."""
+    if muon:
+        expected = dict(initial_lr=0.02, lr=0.02, momentum=0.95, nesterov=True,
+                        ns_coeffs=[[3.4445, -4.775, 2.0315]], ns_steps=5, params=[0, 1],
+                        use_adjusted_lr=False, use_muon=True, weight_decay=0.0, weight_decouple=True)
+        if step:
+            expected["step"] = step
+    else:
+        expected = dict(amsgrad=False, betas=[0.9, 0.999], capturable=False, decoupled_weight_decay=True,
+                        differentiable=False, eps=1e-08, foreach=None, fused=None, initial_lr=0.01,
+                        lr=0.01, maximize=False, params=[0, 1], weight_decay=0.01)
+    state._equal(group, expected, "D0 optimizer group")
+
+
 def _d0_buffers(snapshot, profiles, n):
     """Verify decoded state against the physical profile shapes and clock, including after Resume."""
     for kind in ("optimizer", "scheduler"):
@@ -190,9 +205,7 @@ def _d0_buffers(snapshot, profiles, n):
         state._equal(b["state_dict"], dict(last_epoch=n, _step_count=n+1, _get_lr_called_within_step=False,
                                            _last_lr=[lr], base_lrs=[lr], lr_lambdas=[None]), "D0 child scheduler")
         group, = a["state_dict"]["param_groups"]
-        state._equal([group["lr"], group["initial_lr"], group["params"]], [lr, lr, [0, 1]], "D0 optimizer group")
-        if muon:
-            state._equal([group["use_muon"], group.get("step", 0)], [True, n], "D0 Muon step")
+        _d0_group(group, muon, n)
         states = a["state_dict"]["state"]
         require(set(states) == ({"0", "1"} if n else set()), "D0 optimizer state count")
         for idx, row in states.items():
@@ -364,6 +377,18 @@ def _r0_checkpoint(folder, adapter, step, plan, reference, keys):
     state._physical_state(folder, reference, {"baseline": keys}, step, mixed_r0=True)
 
 
+def _r0_input(stage, policy_hash, expected):
+    from mikazuki.parameter_policy_admission import fingerprint_effective_training_config
+
+    config = stage["effective_config"]
+    require(stage["admission"] == "inactive" and stage["ack"] is False and stage["policy_hash"] == policy_hash
+            and config["sd3_reproducible"] is False and config["full_bf16"] is False
+            and config["mixed_precision"] == "bf16" and config["seed"] == 123456
+            and stage["config"] == fingerprint_effective_training_config(config), "Unexpected R0 admission or config")
+    for name in (*ASSETS, "train_data_dir", "output_dir", "parameter_policy_config", "resume"):
+        state._equal(config.get(name), expected.get("--" + name), "R0 effective " + name)
+
+
 def _r0_semantics(evidence, step):
     state._equal(evidence["forward_semantics"], state.expected_forward(False), "R0 default attention")
     state._equal(evidence["train_state"], dict(current_step=step, current_epoch=step), "R0 train state")
@@ -402,9 +427,6 @@ def _r0(folder, plan, dataset, hardware):
     require(inspected["cuda_initialized"] is False and set(inspected["stages"]) == {"fresh", "resume"},
             "Invalid R0 CPU inspection")
     state._equal(inspected["token_shapes"], [[1, 77], [1, 77], [1, 256]] * 2, "R0 tokenizer shapes")
-    for stage in inspected["stages"].values():
-        require(stage["admission"] == "inactive" and stage["ack"] is False and stage["policy_hash"] == policy_hash
-                and re.fullmatch("[0-9a-f]{64}", stage["config"]), "Unexpected R0 admission")
     adapters, records = [], []
     for step, stage, label in ((1, "fresh", "fresh"), (2, "resume", "resumed")):
         argv = manifest[stage + "_command"]
@@ -413,6 +435,7 @@ def _r0(folder, plan, dataset, hardware):
         if step == 2:
             expected["--resume"] = manifest["fresh_checkpoint_dir"]
         state._equal(r0.sd3b._read_options(argv), expected, "R0 command")
+        _r0_input(inspected["stages"][stage], policy_hash, expected)
         stem = f"sd3c1-r0-step{step:08}"
         path = folder / stage / (stem + "-state")
         adapter = folder / stage / (stem + ".safetensors")

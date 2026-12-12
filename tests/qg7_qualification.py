@@ -158,7 +158,9 @@ class SD35OfflineReview(unittest.TestCase):
                 for i, shape in enumerate(shapes.values()):
                     moment = dict(tensor=tensor(shape, n))
                     moments[str(i)] = dict(exp_avg=moment, exp_avg_sq=moment, step=dict(tensor=saved))
-            group = dict(lr=0.01, initial_lr=0.01, params=[0, 1])
+            group = dict(lr=0.01, initial_lr=0.01, params=[0, 1], amsgrad=False, betas=[0.9, 0.999],
+                         capturable=False, decoupled_weight_decay=True, differentiable=False, eps=1e-08,
+                         foreach=None, fused=None, maximize=False, weight_decay=0.01)
             optimizer = record("optimizer", dict(param_groups=[group], state=moments))
             return dict(model={k: tensor(v, n+1) for k, v in shapes.items()}, optimizer=optimizer,
                         scheduler=scheduler, **review._d0_clocks(cid, n))
@@ -262,6 +264,26 @@ class SD35OfflineReview(unittest.TestCase):
                 self.assertIn(plan["head"], record["argv"])
         self.assertEqual(commands["preflight"]["argv"], commands["r0"]["argv"] + ["--preflight"])
         self.assertIn("--inspect-r0", commands["inspect"]["argv"])
+
+    def test_final_muon_options_and_reconstructed_r0_fingerprints(self):
+        from mikazuki.parameter_policy_admission import fingerprint_effective_training_config
+
+        muon = dict(lr=0.02, initial_lr=0.02, params=[0, 1], momentum=0.95, nesterov=True,
+                    ns_coeffs=[[3.4445, -4.775, 2.0315]], ns_steps=5, step=2, use_adjusted_lr=False,
+                    use_muon=True, weight_decay=0.0, weight_decouple=True)
+        review._d0_group(muon, True, 2)
+        for change in (dict(ns_steps=99), dict(nesterov=False), dict(step=1)):
+            with self.assertRaisesRegex(ValueError, "D0 optimizer group"):
+                review._d0_group({**muon, **change}, True, 2)
+
+        config = dict(sd3_reproducible=False, full_bf16=False, mixed_precision="bf16", seed=123456,
+                      output_dir="r0", resolution=[512, 512])
+        stage = dict(admission="inactive", ack=False, policy_hash="a"*64, effective_config=config,
+                     config=fingerprint_effective_training_config(config))
+        review._r0_input(stage, stage["policy_hash"], {"--output_dir": "r0"})
+        for change in (dict(config="0"*64), dict(effective_config=dict(config, sd3_reproducible=True))):
+            with self.assertRaisesRegex(ValueError, "R0 admission"):
+                review._r0_input({**stage, **change}, stage["policy_hash"], {"--output_dir": "r0"})
 
     def test_mixed_r0_rejects_relabelled_attention_and_progress(self):
         evidence = dict(

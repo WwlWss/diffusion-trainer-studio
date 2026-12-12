@@ -45,7 +45,8 @@ def inspect_r0(manifest):
                 or args.mixed_precision != "bf16" or snap.policy_hash != inputs["policy_hash"]):
             raise RuntimeError(f"{stage} mixed-BF16 admission mismatch: {snap.admission}")
         proof["stages"][stage] = {"admission": snap.admission.status, "ack": snap.experimental_ack,
-                                  "policy_hash": snap.policy_hash, "config": snap.effective_config_fingerprint}
+                                  "policy_hash": snap.policy_hash, "config": snap.effective_config_fingerprint,
+                                  "effective_config": vars(args)}
 
     strategy = production.strategy_sd3.Sd3TokenizeStrategy()
     tokens = strategy.tokenize("offline tokenizer check")
