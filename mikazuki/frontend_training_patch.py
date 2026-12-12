@@ -44,6 +44,28 @@ def patch_training_layout_js(content: str) -> str:
         "schema hot reload",
     )
 
+    # Vue does not await async onBeforeMount hooks. Do not let a direct
+    # training-page visit bind an empty or stale schema before the fetch ends.
+    content = _replace_once(
+        content,
+        'const t=usePageData();return onBeforeMount(async()=>{loadSharedToWindow(),schemaManagerInstance.loadLocalSchema(),await ',
+        'const t=usePageData(),__schemasReady=ref(!1);return onBeforeMount(async()=>{loadSharedToWindow(),schemaManagerInstance.loadLocalSchema();try{await ',
+        "start schema initialization",
+    )
+    content = _replace_once(
+        content,
+        'await schemaManagerInstance.loadServerSchema())}),(r,n)=>',
+        'await schemaManagerInstance.loadServerSchema())}catch(error){ElMessage.error(error.message||String(error))}'
+        'finally{__schemasReady.value=schemaManagerInstance.schemas.length>0}}),(r,n)=>',
+        "finish schema initialization",
+    )
+    content = _replace_once(
+        content,
+        '(openBlock(),createBlock(MainPage,{key:unref(t).key}))',
+        '__schemasReady.value?(openBlock(),createBlock(MainPage,{key:unref(t).key})):createCommentVNode("",!0)',
+        "wait for schema before mounting the training page",
+    )
+
     # This is part of the bundle's existing const declaration chain. Mutable
     # preview state therefore lives inside refs instead of being reassigned.
     content = _replace_once(
@@ -148,11 +170,51 @@ def patch_training_layout_js(content: str) -> str:
         "history effective preview",
     )
 
+    # The checkbox communicates the per-run consent requirement. Keep
+    # unrelated runtime blockers visible as errors, including mixed lists.
     content = _replace_once(
         content,
-        'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",onClick:O}',
-        '__isComponentMode()&&a.value.full_bf16===!0&&__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0?createBaseVNode("label",{style:{display:"flex",alignItems:"center",gap:"8px",margin:"0px 0px 10px 0px"}},[createBaseVNode("input",{type:"checkbox",checked:__experimentalFullBf16Ack.value,onChange:$event=>__experimentalFullBf16Ack.value=$event.target.checked}),createTextVNode("我确认本次 Start 使用实验性 Full-BF16 路径；当前仍受后端准入门槛限制")]):createCommentVNode("",!0),createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0),onClick:O}',
+        '["Component runtime is not ready."])}else',
+        '["Component runtime is not ready."]);'
+        'if(R.admission&&R.admission.status=="ack_required"&&R.admission.requires_experimental_ack===!0'
+        '&&Array.isArray(R.admission.runtime_blockers)&&R.admission.runtime_blockers.length===1'
+        '&&d.value.length===1&&d.value[0]===R.admission.runtime_blockers[0])d.value=[]}else',
+        "show pending consent separately from config errors",
+    )
+    # Keep exactly one Vue block in both v-if branches. A plain VNode paired
+    # with a block comment corrupts the parent's dynamicChildren on a toggle.
+    start_row = (
+        'createVNode(U,{gutter:10,style:{margin:"0px 20px 10px 20px"}},{default:withCtx(()=>['
+        'createVNode(k,{span:12,style:{"padding-left":"0"}},{default:withCtx(()=>['
+        'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",'
+    )
+    consent = (
+        '__isComponentMode()&&a.value.full_bf16===!0&&__admission.value&&'
+        '__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0'
+        '?(openBlock(),createElementBlock("label",{key:"experimental-bf16",'
+        'style:{display:"flex",alignItems:"center",gap:"8px",margin:"0 20px 10px",lineHeight:"1.4"}},['
+        'createBaseVNode("input",{type:"checkbox",checked:__experimentalFullBf16Ack.value,'
+        'onChange:$event=>__experimentalFullBf16Ack.value=$event.target.checked},null,8,["checked"]),'
+        'createTextVNode("我确认本次 Start 使用实验性 Full-BF16 路径；当前仍受后端准入门槛限制")]))'
+        ':createCommentVNode("",!0),'
+    )
+    content = _replace_once(
+        content,
+        start_row + 'onClick:O}',
+        consent + start_row +
+        'disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&'
+        '!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0),onClick:O}',
         "start pending disable",
+    )
+
+    # The original static button had no dynamic prop list, so optimized
+    # updates skipped changes to disabled after import, edit and submission.
+    start_slot = 'onClick:O},{default:withCtx(()=>[createTextVNode(toDisplayString(unref(v)("start_train")),1)]),_:1}'
+    content = _replace_once(
+        content,
+        start_slot + ')',
+        start_slot + ',8,["disabled"])',
+        "reactive start button",
     )
 
     forbidden = (

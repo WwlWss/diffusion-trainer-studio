@@ -239,6 +239,27 @@ class Sd3UiResumeTests(unittest.TestCase):
                 other = "max_train_steps" if expected_total_key == "max_train_epochs" else "max_train_epochs"
                 self.assertNotIn(other, prepared.config)
 
+        # API exports are effective TOML, while the GUI schema expects
+        # decimal strings and has different defaults for newly created jobs.
+        raw = {"full_bf16": True, "learning_rate": 1e-4, "unet_lr": 0,
+               "text_encoder_lr": 1e-5, "max_train_steps": 2}
+        gui = rehydrate_trainer_config(raw, "sd3-lora")
+        for name in ("learning_rate", "unet_lr", "text_encoder_lr"):
+            self.assertEqual(gui[name], str(raw[name]))
+        for name in ("cache_latents_to_disk", "cache_text_encoder_outputs_to_disk"):
+            self.assertIs(gui[name], False)
+        self.assertEqual(gui["save_precision"], "bf16")
+        self.assertNotIn("experimental_full_bf16_ack", gui)
+        explicit = dict(raw, cache_latents_to_disk=True, cache_text_encoder_outputs_to_disk=True,
+                        save_precision="float", learning_rate="1e-4")
+        restored = rehydrate_trainer_config(explicit, "sd3-lora")
+        for name in ("cache_latents_to_disk", "cache_text_encoder_outputs_to_disk",
+                     "save_precision", "learning_rate"):
+            self.assertEqual(restored[name], explicit[name])
+        ordinary = rehydrate_trainer_config({"full_bf16": False}, "sd3-lora")
+        self.assertNotIn("cache_latents_to_disk", ordinary)
+        self.assertNotIn("save_precision", ordinary)
+
     def test_resume_rehydrate_preserves_absolute_steps(self):
         resume = self.checkpoint()
         raw = {

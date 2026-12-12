@@ -161,6 +161,14 @@ if ("fallback_optimizer_profile" in a.value.parameter_policy_components.base) {
 
     def test_ack_checkbox_is_visible_transient_and_start_consumes_once(self):
         self.assertIn("我确认本次 Start 使用实验性 Full-BF16 路径", self.patched)
+        self.assertIn("__schemasReady.value?(openBlock(),createBlock(MainPage", self.patched)
+        # Vue needs one block on either side of v-if and explicit prop
+        # tracking. The original asymmetric branches duplicated Start.
+        self.assertEqual(self.patched.count('unref(v)("start_train")'), 1)
+        self.assertIn('?(openBlock(),createElementBlock("label",{key:"experimental-bf16"', self.patched)
+        self.assertIn('target.checked},null,8,["checked"])', self.patched)
+        self.assertIn('unref(v)("start_train")),1)]),_:1},8,["disabled"])', self.patched)
+        self.assertIn('d.value.length===1&&d.value[0]===R.admission.runtime_blockers[0]', self.patched)
         self.assertIn("__experimentalFullBf16Ack=ref(!1)", self.patched)
         self.assertIn("__experimentalFullBf16Ack.value=!1", self.patched)
         self.assertIn("__admission.value.requires_experimental_ack===!0", self.patched)

@@ -174,6 +174,17 @@ def rehydrate_trainer_config(
 
     args = _network_arg_items(config.pop("network_args", None))
     if page_train_type == "sd3-lora":
+        # The trainer emits numbers but the shared GUI uses string inputs
+        # for decimal and scientific notation. Leave non-numeric types alone.
+        for field in ("learning_rate", "unet_lr", "text_encoder_lr"):
+            if type(config.get(field)) in (int, float):
+                config[field] = str(config[field])
+        # For an imported Full-BF16 run, absent store_true flags mean no
+        # disk cache. The GUI's new-job defaults would change that contract.
+        if config.get("full_bf16") is True:
+            config.setdefault("cache_latents_to_disk", False)
+            config.setdefault("cache_text_encoder_outputs_to_disk", False)
+            config.setdefault("save_precision", "bf16")
         # Existing/legacy trainer TOML contains one or both raw duration flags.
         # Rehydrate a single semantic UI target. Historical sd-scripts gives
         # max_train_epochs priority when both flags were provided.
