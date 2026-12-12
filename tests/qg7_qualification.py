@@ -128,32 +128,107 @@ def _cases(result):
 
 class SD35OfflineReview(unittest.TestCase):
     def test_d0_requires_real_saved_state_handoff_and_accumulation(self):
+        import hashlib
+        import math
+        import struct
+
         cid = d0.ADAMW_FULL_BF16_CASE_IDS[1]
         bundle = d0.ADAMW_FULL_BF16_EVIDENCE_BUNDLE_ID
         sha = "a" * 40
-        checkpoint = dict(model="weights", optimizer="state", scheduler="clock")
-        common = dict(evidence_bundle_id=bundle, optimizer_qualification_eligible=False,
-                      accelerator=dict(device="cuda", distributed_type="NO", num_processes=1))
-        steps = [dict(logical_step=i, accumulation_steps=2,
-                      microsteps=[dict(sync_gradients=False), dict(sync_gradients=True)]) for i in (1, 2)]
-        steps[0].update(before=dict(optimizer="empty"), after=checkpoint.copy())
-        steps[1].update(before=checkpoint.copy(), after=dict(optimizer="updated"))
-        first = dict(**common, step=steps[0], trainable_dtypes=["torch.bfloat16"],
-                     handoff=dict(**checkpoint, case_id=cid, commit=sha, evidence_bundle_id=bundle))
-        second = dict(**common, step=steps[1], restored=checkpoint.copy())
+        shapes = {"double_blocks.0.bias": [8], "double_blocks.0.weight": [8, 8]}
+
+        def tensor(shape, n):
+            return dict(sha256=str(n)*64, shape=shape, numel=math.prod(shape), finite=True, nonzero=True,
+                        dtype="torch.bfloat16", device_type="cuda")
+
+        def record(kind, child, **clocks):
+            value = dict(kind="dts_parameter_policy_composite_" + kind, topology_fingerprint="1"*64,
+                         children=dict(main=dict(optimizer_type="AdamW", topology_fingerprint="2"*64,
+                                                 state_dict=child)), **clocks)
+            return dict(value=value, sha256=review.state._signature(value))
+
+        def snapshot(n):
+            clock = dict(last_epoch=n, _step_count=n+1, _get_lr_called_within_step=False,
+                         _last_lr=[0.01], base_lrs=[0.01], lr_lambdas=[None])
+            scheduler = record("scheduler", clock, last_epoch=n, step_count=n+1)
+            moments = {}
+            if n:
+                saved = dict(tensor([], n), dtype="torch.float32", device_type="cpu",
+                             sha256=hashlib.sha256(struct.pack("<f", n)).hexdigest())
+                for i, shape in enumerate(shapes.values()):
+                    moment = dict(tensor=tensor(shape, n))
+                    moments[str(i)] = dict(exp_avg=moment, exp_avg_sq=moment, step=dict(tensor=saved))
+            group = dict(lr=0.01, initial_lr=0.01, params=[0, 1])
+            optimizer = record("optimizer", dict(param_groups=[group], state=moments))
+            return dict(model={k: tensor(v, n+1) for k, v in shapes.items()}, optimizer=optimizer,
+                        scheduler=scheduler, **review._d0_clocks(cid, n))
+
+        def phase(i):
+            gradients = {str(j): tensor(v, 3) for j, v in enumerate(shapes.values())}
+            microsteps = [dict(microstep=j, sync_gradients=sync, loss=0.2, gradients=gradients,
+                               model_changed=sync, optimizer_state_changed=sync, scheduler_state_changed=sync,
+                               **review._d0_clocks(cid, i if sync else i-1))
+                          for j, sync in enumerate((False, True), 1)]
+            step = dict(logical_step=i, accumulation_steps=2, before=snapshot(i-1),
+                        after=snapshot(i), microsteps=microsteps)
+            return dict(step=step, accelerator=review._ACCELERATOR, backend_scaffold="flux-finetune",
+                        evidence_bundle_id=bundle, optimizer_qualification_eligible=False)
+
+        first, second = phase(1), phase(2)
+        restored = {k: snapshot(1)[k] for k in ("optimizer", "model", "scheduler")}
+        contract = execution.build_parameter_policy_execution_contract(
+            train_type="flux-finetune", effective_config=dict(full_bf16=True, mixed_precision="bf16"))
+        handoff = dict(**restored, case_id=cid, commit=sha, evidence_bundle_id=bundle,
+                       version=1, schema="dts.parameter-policy.adamw-full-bf16-handoff", accumulation_steps=2,
+                       execution_identity=contract.execution_identity(), execution_signature=contract.execution_signature())
+        first.update(handoff=handoff, trainable_dtypes=["torch.bfloat16"])
+        second.update(restored=deepcopy(restored))
         phases = [dict(details=first), dict(details=second)]
         review._d0_steps(cid, phases, bundle, sha)
         for mutate in (
             lambda a, b: a["handoff"].update(commit="b"*40),
+            lambda a, b: a["handoff"].pop("execution_signature"),
+            lambda a, b: a["handoff"].update(accumulation_steps=1),
+            lambda a, b: (a["handoff"].update(model=None), b["restored"].update(model=None)),
             lambda a, b: b["restored"].pop("scheduler"),
             lambda a, b: b["restored"].update(optimizer="other"),
             lambda a, b: b["step"]["before"].update(optimizer="fresh"),
+            lambda a, b: b["step"].update(after={"optimizer": None}),
+            lambda a, b: b["step"]["after"].update(scheduler_step_count=2),
+            lambda a, b: b["step"]["after"].update(adamw_step_counters=[1, 1]),
             lambda a, b: a["step"]["microsteps"][0].update(sync_gradients=True),
+            lambda a, b: a["step"]["microsteps"][1]["gradients"]["0"].update(finite=False),
         ):
             fake = deepcopy(phases)
             mutate(*(p["details"] for p in fake))
             with self.assertRaises(ValueError):
                 review._d0_steps(cid, fake, bundle, sha)
+
+    def test_d0_session_requires_verified_post_prepare_identity(self):
+        contract = execution.build_parameter_policy_execution_contract(
+            train_type="flux-finetune", effective_config=dict(full_bf16=True, mixed_precision="bf16"))
+        probe = dict(execution_identity=contract.execution_identity(), execution_signature=contract.execution_signature(),
+                     accelerator=review._ACCELERATOR, b2_post_prepare_identity_audit="pass",
+                     optimizer_scaffold="AdamW", optimizer_qualification_eligible=False, backend_scaffold="flux-finetune",
+                     trainable_dtypes_before_prepare=["torch.bfloat16"], trainable_dtypes_after_prepare=["torch.bfloat16"])
+        review._d0_session(probe)
+        for change in (dict(b2_post_prepare_identity_audit="failed"), dict(execution_signature="0"*64),
+                       dict(trainable_dtypes_after_prepare=["torch.float32"])):
+            with self.assertRaises(ValueError):
+                review._d0_session({**probe, **change})
+
+    def test_d0_mixed_requires_actual_ownership_and_reference_contract(self):
+        cid = d0.MUON_ADAMW_FALLBACK_FULL_BF16_CASE_IDS[0]
+        bundle = d0.MUON_ADAMW_FALLBACK_FULL_BF16_EVIDENCE_BUNDLE_ID
+        for key, change in (("ownership", dict(covers_all_trainable=False, disjoint=False)),
+                            ("qualification_contract", dict(fallback_parameter_class="matrix_weight")),
+                            ("routing", dict(fallback_count=0))):
+            first = dict(**review._d0_routing(True), accelerator=review._ACCELERATOR, backend_scaffold="flux-finetune",
+                         evidence_bundle_id=bundle, optimizer_qualification_eligible=False,
+                         step=dict(logical_step=1, accumulation_steps=1, microsteps=[{}]))
+            first[key].update(change)
+            with self.assertRaisesRegex(ValueError, key):
+                review._d0_steps(cid, [dict(details=first), dict(details={})], bundle, "a"*40)
 
     def test_r0_rejects_foreign_policy_device_and_qualification_claims(self):
         policy = make_policy()
@@ -171,6 +246,36 @@ class SD35OfflineReview(unittest.TestCase):
                     patch.object(review, "digest", return_value="0"*64):
                 with self.assertRaisesRegex(ValueError, "R0 identity"):
                     review._r0(Path("r0"), plan, Path("data"), dict(gpu="GPU"))
+
+    def test_collector_reconstructs_fixed_cpu_and_gpu_commands(self):
+        from tools import run_sd35_reproducible_baselines as runner
+
+        self.assertEqual(runner.ROOT, review.ROOT)
+        plan = dict(head="d" * 40, models={key: key + ".safetensors" for key in review.ASSETS})
+        commands = review.baseline_commands(Path("baseline"), plan, Path("dataset"))
+        self.assertEqual(list(commands), ["prepare", "preflight", "inspect", "d0", "r0"])
+        for name, record in commands.items():
+            self.assertEqual(record["cwd"], str(review.ROOT))
+            self.assertIs(record["gpu"], name in ("d0", "r0"))
+            self.assertNotIn("--experimental_full_bf16_ack", record["argv"])
+            if record["gpu"]:
+                self.assertIn(plan["head"], record["argv"])
+        self.assertEqual(commands["preflight"]["argv"], commands["r0"]["argv"] + ["--preflight"])
+        self.assertIn("--inspect-r0", commands["inspect"]["argv"])
+
+    def test_mixed_r0_rejects_relabelled_attention_and_progress(self):
+        evidence = dict(
+            forward_semantics=review.state.expected_forward(False),
+            train_state=dict(current_step=1, current_epoch=1),
+            progress=dict(schema="dts.sd3.resume-progress", version=1, completed_optimizer_steps=1,
+                          current_epoch=1, dataloader_batches=1, gradient_accumulation_steps=1, num_processes=1),
+        )
+        review._r0_semantics(evidence, 1)
+        for change in (dict(forward_semantics=review.state.expected_forward(True)),
+                       dict(progress=dict(evidence["progress"], version=True)),
+                       dict(train_state=dict(current_step=2, current_epoch=1))):
+            with self.assertRaisesRegex(ValueError, "R0"):
+                review._r0_semantics({**evidence, **change}, 1)
 
     def test_candidate_replays_raw_records_and_stays_pending(self):
         result = _matrix()

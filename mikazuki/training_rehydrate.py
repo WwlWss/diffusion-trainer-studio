@@ -25,6 +25,9 @@ def checked_sd3_overrides(config: dict, custom: dict) -> dict:
     nested = config.get("__ui_custom_overrides", {})
     if not isinstance(nested, dict):
         raise ValueError("__ui_custom_overrides must be a mapping.")
+    for overlay in (custom, nested):
+        if "ui_custom_params" in overlay or "__ui_custom_overrides" in overlay:
+            raise ValueError("Trainer TOML cannot recursively override UI parameters or sd3_reproducible.")
     for source in (config, custom, nested):
         if "experimental_full_bf16_ack" in source:
             raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
@@ -32,9 +35,7 @@ def checked_sd3_overrides(config: dict, custom: dict) -> dict:
             raise ValueError("sd3_reproducible must be a boolean.")
         # The Trainer flattens TOML tables into its argparse namespace. A
         # section must not turn on either control behind the preview's back.
-        for name, section in source.items():
-            if source is config and name == "__ui_custom_overrides":
-                continue
+        for section in source.values():
             if isinstance(section, dict):
                 if "experimental_full_bf16_ack" in section:
                     raise ValueError("experimental_full_bf16_ack is a per-run confirmation, forbidden in TOML.")
@@ -128,6 +129,8 @@ def rehydrate_trainer_config(
     """
     config = deepcopy(effective_config)
     overrides = checked_sd3_overrides(config, parse_ui_custom_params(config.get("ui_custom_params")))
+    if "sd3_reproducible" in overrides:
+        raise ValueError("Imported Trainer TOML must specify sd3_reproducible at the top level.")
     parameter_policy_path = config.pop("parameter_policy_config", None)
     blockers = sd3_reproducible_blockers(
         {**config, **overrides}, train_type=page_train_type, component=bool(parameter_policy_path),

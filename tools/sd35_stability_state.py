@@ -123,7 +123,7 @@ def _reference(profile, steps, *, reproducible=False):
     return manifest, routes
 
 
-def _physical_state(folder, manifest, routes, step):
+def _physical_state(folder, manifest, routes, step, *, mixed_r0=False):
     from types import SimpleNamespace
     import torch
 
@@ -152,7 +152,11 @@ def _physical_state(folder, manifest, routes, step):
         params = [SimpleNamespace(shape=ADAPTER_SHAPES[k]) for k in routes[name]]
         group = SimpleNamespace(learning_rate=_LR, parameters=params)
         spec = SimpleNamespace(profile_name=name, optimizer_type=kind, groups=[group])
-        _equal(checked_sd3_step_values(saved, spec), [step], name + " physical steps")
+        if mixed_r0:
+            _require(kind == "AdamW" and name == "baseline", "R0 optimizer")
+            _equal(sorted(saved["state"]), list(range(len(params))), "R0 AdamW states")
+        else:
+            _equal(checked_sd3_step_values(saved, spec), [step], name + " physical steps")
         options = dict(params=list(range(len(params))), lr=_LR, initial_lr=_LR)
         if kind == "Muon":
             options.update(use_muon=True, step=step, momentum=0.95, nesterov=True, weight_decay=0.0,
@@ -170,6 +174,10 @@ def _physical_state(folder, manifest, routes, step):
             _equal(sorted(row), fields, key + " optimizer fields")
             for field, tensor in row.items():
                 _require(tensor.device.type == "cpu" and torch.isfinite(tensor).all().item(), key + "." + field)
+                if mixed_r0:
+                    shape = () if field == "step" else ADAPTER_SHAPES[key]
+                    _require(tensor.dtype == torch.float32 and tensor.shape == shape
+                             and (field != "step" or tensor.item() == step), "R0 AdamW " + field)
             if kind == "AdamW":
                 _require((row["exp_avg_sq"] >= 0).all().item(), key + " negative second moment")
 
@@ -256,6 +264,13 @@ def _model(folder, manifest, order, step, epoch, output_name, final):
                 base_model_sha256=base, bf16_weight_tensors=count, bf16_weight_elements=elements)
 
 
+def expected_forward(reproducible: bool) -> dict:
+    mode = dict(version=2, mmdit_sdpa="math") if reproducible else dict(version=1)
+    return dict(**mode, schema="dts.sd3.forward-semantics", model_type_hint="5-medium", depth=_ARCH.depth,
+                hidden_size=_ARCH.hidden_size, num_heads=_ARCH.num_heads, head_dim=_ARCH.head_dim,
+                extra_attention_layers=_ARCH.extra_attention_layers, attention_contract="extra-attention-head-dim-v1")
+
+
 def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches: int, seed: int,
                   policy_hash: str, parent_id: str | None, reproducible: bool = False) -> dict:
     """Validate a single step or final state. Callers bind source, order and IDs across runs."""
@@ -285,12 +300,7 @@ def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches:
         schema="dts.sd3.bucket-order.v1")
     _equal(order, dict(**mode, seed=seed, batches=batches, accumulation=accumulation,
                        order_sha256=order["order_sha256"]), "data order and attention mode")
-    forward = dict(version=2, mmdit_sdpa="math") if reproducible else dict(version=1)
-    _equal(_read(folder / "dts_sd3_forward_semantics.json"),
-           dict(**forward, schema="dts.sd3.forward-semantics", model_type_hint="5-medium", depth=_ARCH.depth,
-                hidden_size=_ARCH.hidden_size, num_heads=_ARCH.num_heads, head_dim=_ARCH.head_dim,
-                extra_attention_layers=_ARCH.extra_attention_layers, attention_contract="extra-attention-head-dim-v1"),
-           "forward semantics")
+    _equal(_read(folder / "dts_sd3_forward_semantics.json"), expected_forward(reproducible), "forward semantics")
     _equal(_read(folder / "dts_sd3_resume_progress.json"),
            dict(schema="dts.sd3.resume-progress", version=1, completed_optimizer_steps=step, current_epoch=epoch,
                 dataloader_batches=batches, gradient_accumulation_steps=accumulation, num_processes=1), "resume cursor")

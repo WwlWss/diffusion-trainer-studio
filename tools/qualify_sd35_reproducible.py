@@ -88,30 +88,213 @@ def _plan(root, sha, pins):
     return plan, image.parent.parent
 
 
+_MUON = "pytorch_optimizer.optimizer.muon.Muon"
+_ADAMW = "torch.optim.adamw.AdamW"
+_ACCELERATOR = dict(device="cuda", distributed_type="NO", num_processes=1)
+_MATRICES = {f"transformer.double_blocks.{i}.weight": shape for i, shape in enumerate(([12, 8], [8, 12]))}
+_BIASES = {f"transformer.double_blocks.{i}.bias": shape for i, shape in enumerate(([12], [8]))}
+_ADAM_SHAPES = {"transformer.double_blocks.0.bias": [8], "transformer.double_blocks.0.weight": [8, 8]}
+
+
+def _d0_identity(record):
+    identity = d0.execution.build_parameter_policy_execution_contract(
+        train_type="flux-finetune", effective_config=dict(full_bf16=True, mixed_precision="bf16"))
+    state._equal(record.get("execution_identity"), identity.execution_identity(), "D0 execution identity")
+    state._equal(record.get("execution_signature"), identity.execution_signature(), "D0 execution signature")
+
+
+def _d0_routing(mixed):
+    """Independent C3/C4 routes, including both Muon transpose paths and explicit bias ownership."""
+    provider = {"class": _MUON, "package": "pytorch-optimizer", "version": "3.10.0"}
+    muon = dict(provider=provider, argument_family=list(d0.MUON_FULL_BF16_ARGUMENT_FAMILY),
+                reference_arguments=dict(momentum=0.95, nesterov=True, ns_coeffs="original", ns_steps=5,
+                                         use_adjusted_lr=False, weight_decay=0.0, weight_decouple=True))
+    assignments = {name: dict(component_id="transformer.double_stream", optimizer_profile="muon" if mixed else "main",
+                              parameter_class="matrix_weight", route_kind="primary", shape=shape)
+                   for name, shape in _MATRICES.items()}
+    if not mixed:
+        routing = dict(assignments=[dict(canonical_name=k, **v) for k, v in assignments.items()],
+                       covers_transpose_false=True, covers_transpose_true=True, fallback_count=0,
+                       matrix_shapes=list(_MATRICES.values()), primary_count=2, trainable_count=2)
+        contract = dict(**muon, schema="dts.parameter-policy.muon-full-bf16-qualification-family",
+                        routing_family="pure_muon", state_family="momentum_buffer", version=1)
+        return dict(provider=provider, routing=routing, qualification_contract=contract)
+    assignments.update({name: dict(component_id="transformer.double_stream", optimizer_profile="adamw_fallback",
+                                   parameter_class="bias", route_kind="fallback", shape=shape)
+                        for name, shape in _BIASES.items()})
+    ownership = dict(covers_all_trainable=True, disjoint=True,
+                     profiles=dict(muon=list(_MATRICES), adamw_fallback=list(_BIASES)))
+    routing = dict(assignments=assignments, fallback_count=2, fallback_profile="adamw_fallback",
+                   fallback_shapes=list(_BIASES.values()), primary_count=2, primary_profile="muon",
+                   primary_shapes=list(_MATRICES.values()), trainable_count=4)
+    contract = dict(schema="dts.parameter-policy.muon-adamw-explicit-fallback-qualification-family", version=1,
+                    routing_family="muon_primary_adamw_explicit_fallback", primary_parameter_class="matrix_weight",
+                    fallback_parameter_class="bias", learning_rates=dict(muon=0.02, adamw_fallback=0.01),
+                    muon=muon, adamw=dict(provider=_ADAMW, reference_arguments={}))
+    return dict(provider=provider, routing=routing, qualification_contract=contract, ownership=ownership)
+
+
+def _d0_clocks(cid, n):
+    count = 2 if n else 0
+    if cid in d0.ADAMW_FULL_BF16_CASE_IDS:
+        return dict(adamw_step_counters=[n] * count, scheduler_step_count=n + 1)
+    muon = dict(child_class=_MUON, groups=[dict(index=0, parameter_count=2, step=n, use_muon=True)],
+                internal_adamw_state_present=False, state_keys=[["momentum_buffer"]] * count,
+                state_parameter_count=count)
+    if cid in d0.MUON_FULL_BF16_CASE_IDS:
+        return dict(muon_group_step_counters=[n], muon_path=muon, scheduler_step_count=n + 1)
+    rates = dict(muon=[0.02], adamw_fallback=[0.01])
+    clocks = {k: dict(last_epoch=n, last_lr=v, mode="external", step_count=n+1) for k, v in rates.items()}
+    return dict(muon=muon, adamw_fallback=dict(child_class=_ADAMW, state_parameter_count=count,
+                state_keys=[["exp_avg", "exp_avg_sq", "step"]] * count, step_counters=[n] * count),
+                schedulers=dict(by_profile=clocks, composite_last_epoch=n, composite_step_count=n+1,
+                                last_lr_by_profile=rates))
+
+
+def _d0_tensor(item, shape, step=None, *, zero_init=False):
+    import hashlib
+    import math
+    import struct
+
+    sha = item["sha256"]
+    require(re.fullmatch("[a-f0-9]{64}", sha), "Invalid D0 tensor digest")
+    if step is not None:
+        require(sha == hashlib.sha256(struct.pack("<f", step)).hexdigest(), "D0 physical AdamW step")
+    if zero_init:
+        require(sha == hashlib.sha256(bytes(2 * math.prod(shape))).hexdigest(), "D0 initial bias")
+    state._equal(item, dict(sha256=sha, shape=shape, numel=math.prod(shape), finite=True, nonzero=not zero_init,
+                            device_type="cpu" if step is not None else "cuda",
+                            dtype="torch.float32" if step is not None else "torch.bfloat16"),
+                 "D0 tensor device, dtype, shape or values")
+
+
+def _d0_buffers(snapshot, profiles, n):
+    """Verify decoded state against the physical profile shapes and clock, including after Resume."""
+    for kind in ("optimizer", "scheduler"):
+        record = snapshot.get(kind)
+        require(isinstance(record, dict) and isinstance(record.get("value"), dict)
+                and record.get("sha256") == state._signature(record["value"]), "D0 " + kind + " digest")
+        value = record["value"]
+        require(set(value["children"]) == set(profiles) and value["kind"] == "dts_parameter_policy_composite_" + kind
+                and re.fullmatch("[0-9a-f]{64}", value["topology_fingerprint"]), "D0 " + kind + " topology")
+    opt, sch = (snapshot[k]["value"] for k in ("optimizer", "scheduler"))
+    state._equal([sch["last_epoch"], sch["step_count"], sch["topology_fingerprint"]],
+                 [n, n+1, opt["topology_fingerprint"]], "D0 scheduler state")
+    for name, shapes in profiles.items():
+        muon = all(len(shape) == 2 for shape in shapes.values())
+        kind, lr = ("Muon", 0.02) if muon else ("AdamW", 0.01)
+        a, b = opt["children"][name], sch["children"][name]
+        require(a["optimizer_type"] == b["optimizer_type"] == kind
+                and a["topology_fingerprint"] == b["topology_fingerprint"]
+                and re.fullmatch("[0-9a-f]{64}", a["topology_fingerprint"]), "D0 child identity")
+        state._equal(b["state_dict"], dict(last_epoch=n, _step_count=n+1, _get_lr_called_within_step=False,
+                                           _last_lr=[lr], base_lrs=[lr], lr_lambdas=[None]), "D0 child scheduler")
+        group, = a["state_dict"]["param_groups"]
+        state._equal([group["lr"], group["initial_lr"], group["params"]], [lr, lr, [0, 1]], "D0 optimizer group")
+        if muon:
+            state._equal([group["use_muon"], group.get("step", 0)], [True, n], "D0 Muon step")
+        states = a["state_dict"]["state"]
+        require(set(states) == ({"0", "1"} if n else set()), "D0 optimizer state count")
+        for idx, row in states.items():
+            require(set(row) == ({"momentum_buffer"} if muon else {"exp_avg", "exp_avg_sq", "step"}),
+                    "D0 optimizer buffers")
+            for field, tensor in row.items():
+                if field == "step":
+                    _d0_tensor(tensor["tensor"], [], n)
+                else:
+                    _d0_tensor(tensor["tensor"], list(shapes.values())[int(idx)])
+
+
 def _d0_steps(cid, phases, bundle, sha):
+    import math
+
     first, second = (phase["details"] for phase in phases)
     accumulation = 1 if ":accum1:" in cid else 2
+    adam = cid in d0.ADAMW_FULL_BF16_CASE_IDS
+    mixed = cid in d0.MUON_ADAMW_FALLBACK_FULL_BF16_CASE_IDS
+    profiles = dict(muon=_MATRICES, adamw_fallback=_BIASES) if mixed else dict(main=_ADAM_SHAPES if adam else _MATRICES)
+    shapes = {k: v for group in profiles.values() for k, v in group.items()}
+    grads = shapes if mixed else {str(i): shape for i, shape in enumerate(shapes.values())}
+    routes = {} if adam else _d0_routing(mixed)
     for i, detail in enumerate((first, second), 1):
         step = detail["step"]
-        state._equal(detail["accelerator"], dict(device="cuda", distributed_type="NO", num_processes=1),
-                     "D0 accelerator")
+        state._equal(detail["accelerator"], _ACCELERATOR, "D0 accelerator")
         state._equal([step["logical_step"], step["accumulation_steps"]], [i, accumulation], "D0 optimizer step")
-        state._equal([m["sync_gradients"] for m in step["microsteps"]],
-                     [False] * (accumulation - 1) + [True], "D0 accumulation")
         require(detail["evidence_bundle_id"] == bundle and detail["optimizer_qualification_eligible"] is False
-                and step["before"]["optimizer"] != step["after"]["optimizer"], "D0 optimizer update")
+                and detail["backend_scaffold"] == "flux-finetune" and len(step["microsteps"]) == accumulation,
+                "D0 optimizer phase")
+        for key, value in routes.items():
+            state._equal(detail.get(key), value, "D0 " + key)
+        models = []
+        for snapshot, n in ((step["before"], i-1), (step["after"], i)):
+            _d0_buffers(snapshot, profiles, n)
+            for key, clock in _d0_clocks(cid, n).items():
+                state._equal(snapshot.get(key), clock, "D0 " + key)
+            if mixed:
+                owners = snapshot["profile_parameters"]
+                require(set(owners) == set(profiles) and all(set(owners[k]) == set(v) for k, v in profiles.items()),
+                        "Wrong D0 profile parameters")
+                model = {k.removeprefix("transformer."): v for group in owners.values() for k, v in group.items()}
+            else:
+                model = snapshot["model"]
+            require(isinstance(model, dict) and set(model) == {k.removeprefix("transformer.") for k in shapes},
+                    "D0 model parameters")
+            for name, tensor in model.items():
+                _d0_tensor(tensor, shapes["transformer." + name],
+                           zero_init=mixed and n == 0 and name.endswith(".bias"))
+            models.append(model)
+        require(all(models[0][k] != models[1][k] for k in models[0]), "D0 parameter did not update")
+        before, after = (step[k]["optimizer"]["value"] for k in ("before", "after"))
+        require(before["topology_fingerprint"] == after["topology_fingerprint"]
+                and all(before["children"][k]["topology_fingerprint"] == after["children"][k]["topology_fingerprint"]
+                        for k in profiles), "D0 topology drift")
+        for j, micro in enumerate(step["microsteps"], 1):
+            sync = j == accumulation
+            loss = micro["loss"]
+            require(type(loss) in (float, int) and math.isfinite(loss) and loss >= 0
+                    and set(micro["gradients"]) == set(grads), "D0 loss or gradients")
+            for key, shape in grads.items():
+                _d0_tensor(micro["gradients"][key], shape)
+            expected = _d0_clocks(cid, i if sync else i-1)
+            if mixed:
+                expected["profile_parameters"] = step["after" if sync else "before"]["profile_parameters"]
+            else:
+                expected.update(model_changed=sync, optimizer_state_changed=sync, scheduler_state_changed=sync)
+            expected.update(sync_gradients=sync, microstep=j)
+            for key, value in expected.items():
+                state._equal(micro.get(key), value, "D0 microstep " + key)
+        if i == 1:
+            saved_model = models[1]
     handoff, restored = first["handoff"], second["restored"]
-    fields = {"model", "optimizer", "scheduler"}
-    if cid in d0.MUON_FULL_BF16_CASE_IDS:
-        fields.add("muon_path")
-    if cid in d0.MUON_ADAMW_FALLBACK_FULL_BF16_CASE_IDS:
-        fields.update(("muon", "adamw_fallback", "profile_parameters", "scheduler_children"))
+    _d0_identity(handoff)
+    state._equal(handoff.get("accumulation_steps"), accumulation, "D0 handoff accumulation")
     require(handoff["case_id"] == cid and handoff["commit"] == sha and handoff["evidence_bundle_id"] == bundle
-            and first["trainable_dtypes"] == ["torch.bfloat16"] and set(restored) == fields, "Invalid D0 handoff")
-    state._equal(restored, {key: handoff[key] for key in fields}, "D0 resume mismatch")
-    state._equal(first["step"]["after"], second["step"]["before"], "D0 step mismatch")
-    for name in ("optimizer", "scheduler"):
-        state._equal(handoff[name], first["step"]["after"][name], "D0 saved " + name)
+            and handoff["schema"] == "dts.parameter-policy." + cid.split(":")[1] + "-full-bf16-handoff"
+            and handoff["version"] == 1 and first["trainable_dtypes"] == ["torch.bfloat16"], "Invalid D0 handoff")
+    for key, value in routes.items():
+        state._equal(handoff.get(key), value, "D0 saved " + key)
+    saved = first["step"]["after"]
+    state._equal(saved, second["step"]["before"], "D0 step mismatch")
+    expected = dict(model=saved_model, optimizer=saved["optimizer"], scheduler=saved["scheduler"])
+    if mixed:
+        identity = handoff["scheduler_identity"]
+        require(handoff["scheduler_signature"] == state._signature(identity)
+                and identity["lr_scheduler"] == "constant" and identity["max_train_steps"] == 8, "D0 scheduler identity")
+        expected.update(muon=saved["muon"], adamw_fallback=saved["adamw_fallback"],
+                        profile_parameters=saved["profile_parameters"], scheduler_children=saved["schedulers"])
+    elif not adam:
+        expected.update(muon_path=saved["muon_path"])
+    state._equal(restored, expected, "D0 resume mismatch")
+    state._equal({key: handoff.get(key) for key in expected}, expected, "D0 saved state")
+
+
+def _d0_session(probe):
+    _d0_identity(probe)
+    state._equal(probe["accelerator"], _ACCELERATOR, "D0 Session accelerator")
+    require(probe["b2_post_prepare_identity_audit"] == "pass" and probe["backend_scaffold"] == "flux-finetune"
+            and probe["optimizer_scaffold"] == "AdamW" and probe["optimizer_qualification_eligible"] is False
+            and probe["trainable_dtypes_before_prepare"] == probe["trainable_dtypes_after_prepare"] == ["torch.bfloat16"],
+            "Missing D0 BF16 Session probe")
 
 
 def _d0(data, sha, hardware):
@@ -144,9 +327,7 @@ def _d0(data, sha, hardware):
         if cid not in d0.EXECUTION_INFRA_CASE_IDS:
             _d0_steps(cid, phases, row["evidence_bundle_id"], sha)
     state._equal(rows[0]["phases"][0]["details"]["environment"], env, "D0 device probe")
-    probe = rows[1]["phases"][0]["details"]
-    require(probe["trainable_dtypes_before_prepare"] == probe["trainable_dtypes_after_prepare"] == ["torch.bfloat16"],
-            "Missing D0 BF16 Session probe")
+    _d0_session(rows[1]["phases"][0]["details"])
     bundles = {
         d0.ADAMW_FULL_BF16_EVIDENCE_BUNDLE_ID: d0.summarize_adamw_full_bf16_bundle(rows),
         d0.MUON_FULL_BF16_EVIDENCE_BUNDLE_ID: d0.summarize_muon_full_bf16_bundle(rows),
@@ -180,28 +361,15 @@ def _r0_checkpoint(folder, adapter, step, plan, reference, keys):
             require(value.dtype == export.dtype == torch.float32 and value.shape == shape
                     and torch.isfinite(value).all().item() and torch.equal(value, export)
                     and (shape or value.item() == 4), "R0 export mismatch")
-    opt, sch = [torch.load(folder / name, map_location="cpu", weights_only=True)
-                for name in ("optimizer.bin", "scheduler.bin")]
-    for saved in (opt, sch):
-        require(saved["topology_fingerprint"] == reference["runtime_topology_fingerprint"]
-                and set(saved["children"]) == {"baseline"}, "R0 topology")
-        child = saved["children"]["baseline"]
-        require(child["optimizer_type"] == "AdamW" and
-                child["topology_fingerprint"] == reference["optimizers"][0]["topology_fingerprint"], "R0 owner")
-    inner = sch["children"]["baseline"]["state_dict"]
-    state._equal([sch["last_epoch"], sch["step_count"], inner["last_epoch"], inner["_step_count"]],
-                 [step, step + 1, step, step + 1], "R0 scheduler")
-    adam = opt["children"]["baseline"]["state_dict"]
-    group, = adam["param_groups"]
-    state._equal(group["params"], list(range(len(keys))), "R0 ordered parameters")
-    require(set(adam["state"]) == set(group["params"]), "Incomplete R0 AdamW state")
-    for idx, name in enumerate(keys):
-        row = adam["state"][idx]
-        require(row["step"].item() == step and row["step"].dtype == torch.float32, "R0 AdamW step")
-        for key in ("exp_avg", "exp_avg_sq"):
-            moment = row[key]
-            require(moment.dtype == torch.float32 and moment.shape == state.ADAPTER_SHAPES[name]
-                    and torch.isfinite(moment).all().item(), "R0 AdamW moment")
+    state._physical_state(folder, reference, {"baseline": keys}, step, mixed_r0=True)
+
+
+def _r0_semantics(evidence, step):
+    state._equal(evidence["forward_semantics"], state.expected_forward(False), "R0 default attention")
+    state._equal(evidence["train_state"], dict(current_step=step, current_epoch=step), "R0 train state")
+    state._equal(evidence["progress"], dict(
+        schema="dts.sd3.resume-progress", version=1, completed_optimizer_steps=step, current_epoch=step,
+        dataloader_batches=1, gradient_accumulation_steps=1, num_processes=1), "R0 progress")
 
 
 def _r0(folder, plan, dataset, hardware):
@@ -229,7 +397,14 @@ def _r0(folder, plan, dataset, hardware):
     options = {"--" + k: v for k, v in common.items()}
     architecture = r0._check_architecture(Path(plan["models"][ASSETS[0]]), fresh=options)
     state._equal(proof["architecture"], architecture, "R0 architecture")
-    state._equal(load(folder / "cpu-inputs.json")["architecture"], architecture, "R0 preflight")
+    inspected = load(folder / "cpu-inputs.json")
+    state._equal(inspected["architecture"], architecture, "R0 preflight")
+    require(inspected["cuda_initialized"] is False and set(inspected["stages"]) == {"fresh", "resume"},
+            "Invalid R0 CPU inspection")
+    state._equal(inspected["token_shapes"], [[1, 77], [1, 77], [1, 256]] * 2, "R0 tokenizer shapes")
+    for stage in inspected["stages"].values():
+        require(stage["admission"] == "inactive" and stage["ack"] is False and stage["policy_hash"] == policy_hash
+                and re.fullmatch("[0-9a-f]{64}", stage["config"]), "Unexpected R0 admission")
     adapters, records = [], []
     for step, stage, label in ((1, "fresh", "fresh"), (2, "resume", "resumed")):
         argv = manifest[stage + "_command"]
@@ -249,6 +424,7 @@ def _r0(folder, plan, dataset, hardware):
             require((marker in log) == (step == 2), "R0 resume log mismatch")
         evidence = r0.sd3b._checkpoint_evidence(path, step=step)
         state._equal(evidence, proof[label], "R0 saved state")
+        _r0_semantics(evidence, step)
         config = r0.verify_component_checkpoint(evidence, policy=policy, policy_hash=policy_hash, expected_step=step)
         state._equal(config, reference, "R0 reference")
         _r0_checkpoint(path, adapter, step, plan, reference, routes["baseline"])
@@ -262,21 +438,38 @@ def _r0(folder, plan, dataset, hardware):
                 adapter_updates=updates)
 
 
-def _baseline(folder, root, plan, pins, dataset, hardware):
-    summary = load(folder / "summary.json")
-    require(summary["sha"] == plan["head"] and summary["tree"] == plan["tree"]
-            and summary["mode"] == "both" and summary["status"] == "pass", "Stale or incomplete D0/R0")
-    artifacts = {str(p.relative_to(folder)): _record(p) for p in _files(folder) if p != folder / "summary.json"}
-    state._equal(summary["artifacts"], artifacts, "D0/R0 raw artifacts")
-    require([item["name"] for item in summary["commands"]] == ["prepare", "preflight", "inspect", "d0", "r0"],
-            "Missing D0/R0 commands")
-    for item in summary["commands"]:
-        state._equal(load(folder / (item["name"] + ".command.json")), item, "D0/R0 command")
-        require(type(item["code"]) is int and item["code"] == 0, "Failed baseline command")
-        if item["name"] in ("d0", "r0"):
-            argv = item["argv"]
-            require(item["gpu"] is True and argv.count("--expected-commit") == 1
-                    and argv[argv.index("--expected-commit") + 1] == plan["head"], "Wrong baseline revision")
+def baseline_commands(folder, plan, dataset):
+    """Reconstruct every invocation from local inputs, never execute an archived command."""
+    target, sha, models = folder / "r0", plan["head"], plan["models"]
+    validation = ["tools/run_sd3_component_gpu_evidence.py", "--manifest", target / "manifest.json",
+                  "--expected-commit", sha, "--output", target / "result.json"]
+    args = {
+        "prepare": ["tools/prepare_sd3_component_baseline.py", "--model", models["pretrained_model_name_or_path"],
+                    "--clip-l", models["clip_l"], "--clip-g", models["clip_g"], "--t5xxl", models["t5xxl"],
+                    "--data-dir", dataset, "--work-dir", target, "--cache-latents", "--cache-text-encoder-outputs"],
+        "preflight": [*validation, "--preflight"],
+        "inspect": ["-I", "tools/run_sd35_reproducible_baselines.py", "--inspect-r0", target / "manifest.json"],
+        "d0": ["tools/run_parameter_policy_execution_gpu_matrix.py", "--expected-commit", sha,
+               "--qualification-mode", "regression", "--output", folder / "d0.json"],
+        "r0": validation,
+    }
+    return {name: dict(name=name, argv=[sys.executable, "-B", "-u", *map(str, argv)],
+                       cwd=str(ROOT), gpu=name in ("d0", "r0")) for name, argv in args.items()}
+
+
+def baseline_environment(hardware):
+    from importlib.metadata import version
+
+    env = hardware["environment"]
+    expected = dict(env["installed_requirement_versions"], torch=env["torch_full_version"],
+                    torchvision=env["torchvision_version"])
+    installed = {name: version(name) for name in expected}
+    state._equal(installed, expected, "Baseline packages")
+    return dict(python=sys.executable, version=sys.version, packages=installed,
+                requirements=_record(ROOT / "requirements.txt"))
+
+
+def baseline_inputs(folder, root, plan, pins):
     # Prior tokenizer inputs must exactly match the rehashed matrix cache.
     inputs = dict(pins)
     for path, sha in plan["inputs"].items():
@@ -285,6 +478,24 @@ def _baseline(folder, root, plan, pins, dataset, hardware):
     for name in ("component-policy.json", "manifest.json"):
         path = folder / "r0" / name
         inputs[str(path)] = _record(path)
+    return inputs
+
+
+def _baseline(folder, root, plan, pins, dataset, hardware):
+    summary = load(folder / "summary.json")
+    require(summary["sha"] == plan["head"] and summary["tree"] == plan["tree"]
+            and summary["mode"] == "both" and summary["status"] == "pass", "Stale or incomplete D0/R0")
+    artifacts = {str(p.relative_to(folder)): _record(p) for p in _files(folder) if p != folder / "summary.json"}
+    state._equal(summary["artifacts"], artifacts, "D0/R0 raw artifacts")
+    commands = baseline_commands(folder, plan, dataset)
+    state._equal([item["name"] for item in summary["commands"]], list(commands), "D0/R0 command sequence")
+    state._equal(summary["environment"], baseline_environment(hardware), "D0/R0 environment")
+    for item in summary["commands"]:
+        state._equal(load(folder / (item["name"] + ".command.json")), item, "D0/R0 command")
+        expected = commands[item["name"]]
+        state._equal(item, dict(**expected, code=0, seconds=item["seconds"]), "D0/R0 invocation")
+        require(type(item["seconds"]) in (float, int) and item["seconds"] > 0, "Invalid baseline duration")
+    inputs = baseline_inputs(folder, root, plan, pins)
     for phase in ("before", "after"):
         state._equal(load(folder / f"inputs-{phase}.json"), inputs, "R0 asset identity")
     checks = dict(d0=_d0(load(folder / "d0.json"), plan["head"], hardware),
@@ -369,7 +580,7 @@ def candidate(root: Path, baseline: Path, assets: Path, sha: str) -> dict:
         schema="dts.sd35-reproducible-qualification.v1", head=sha, tree=plan["tree"],
         scope="sd35-medium-component-full-bf16-mmdit-math", qualification="pending",
         independent_review_required=True, promotion_eligible=False, production_qualification_mutated=False,
-        remaining_checks=["windows_cpu", "linux_cpu", "independent_review"],
+        remaining_checks=["windows_cpu", "linux_cpu", "throughput_and_memory", "failure_paths", "independent_review"],
         sd3_reproducible=True, default_in_scope=False, default_exact=result["default_exact"],
         hardware=hardware, sources_sha256=sources, matrix_records_sha256=inventory, inputs_sha256=inputs,
         baselines=checks, cases=cases,

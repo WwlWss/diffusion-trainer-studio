@@ -63,6 +63,13 @@ class SD3ReproducibleRequests(unittest.TestCase):
                     self.assertEqual(job.config, preview.config)
                     self.assertNotIn("experimental_full_bf16_ack", job.config)
 
+    def test_invisible_override_is_rejected_on_import(self):
+        job = _real_prepare_request()(gui(sd3_reproducible=False), SD3)
+        for hidden in (True, False):
+            payload = dict(job.config, __ui_custom_overrides={"sd3_reproducible": hidden})
+            with self.assertRaisesRegex(ValueError, "sd3_reproducible"):
+                rehydrate_trainer_config(payload, SD3, sidecars=job.sidecars)
+
     def test_custom_overlay_is_effective_and_r1_r2_gate_remains(self):
         prepare = _real_prepare_request()
         raw = gui(sd3_reproducible=False, ui_custom_params="full_bf16=true\nsd3_reproducible=true")
@@ -95,7 +102,11 @@ class SD3ReproducibleRequests(unittest.TestCase):
             *({"sd3_reproducible": v} for v in (None, 0, 1, "true", "false", {}, [])),
             {"sd3_reproducible": "true", "ui_custom_params": "sd3_reproducible=false"},
             {"__ui_custom_overrides": {"sd3_reproducible": 1}},
+            {"sd3_reproducible": False, "__ui_custom_overrides": {"sd3_reproducible": True}},
+            {"sd3_reproducible": True, "__ui_custom_overrides": {"sd3_reproducible": False}},
             {"ui_custom_params": 'sd3_reproducible="false"'},
+            {"sd3_reproducible": True, "ui_custom_params": 'ui_custom_params="sd3_reproducible=false"'},
+            {"sd3_reproducible": False, "ui_custom_params": 'ui_custom_params="sd3_reproducible=true"'},
             {"ui_custom_params": "[training]\nsd3_reproducible=true"},
             {"ui_custom_params": "[training]\nexperimental_full_bf16_ack=true"},
             {"sd3_reproducible": True, "ui_custom_params": "full_bf16=false"},
