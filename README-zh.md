@@ -18,45 +18,133 @@ _✨ 多架构 Diffusion 模型训练工作台 ✨_
   <a href="README.md">English README</a>
 </p>
 
-Diffusion Trainer Studio（DTS）是一套面向多种 Diffusion 模型架构的训练 WebUI、脚本预设和一键训练环境。项目从原有 SD-Trainer / LoRA-scripts 工作流持续发展，现已包含独立的 LoRA 与全参微调页面、统一配置校验、扩展 Tagger，以及完整的 Anima 训练支持。
+Diffusion Trainer Studio（DTS）是一套用于 LoRA 训练和全参微调的 WebUI，基于秋葉的 [LoRA-scripts / SD-Trainer](https://github.com/Akegarasu/lora-scripts) 和 [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) 开发。DTS 在训练页面里增加了两项可以独立使用的控制。
+
+| 你想做什么 | 从这里开始 |
+| --- | --- |
+| 只训练部分 LoRA，给不同组件设不同学习率，或在同一次训练中搭配 Muon 和 AdamW | [Component 按组件训练](#component-按组件训练) |
+| 给一张图同时准备自然语言和标签，按 7∶3 抽取，只打乱标签 | [Multi-Caption 一图多提示词](#multi-caption-一图多提示词) |
+
+[支持的模型](#主要训练工作流) · [安装与独立训练环境](#安装) · [启动 WebUI](#启动-webui)
+
+## Component 按组件训练
+
+训练 SDXL LoRA 时，如果只想调整 U-Net 的注意力和前馈网络，同时保持文本编码器不变，可以把这两组适配器打开，给它们设置不同的学习率，再冻结其余组。**Component 让你在一次训练里逐组决定哪些参数更新、用哪个优化器、学习率是多少。**
+
+组件按模型结构和功能划分，各模型的清单不同。LoRA 页面控制挂在对应模块上的适配器，底模保持冻结。全参微调页面直接控制模型原有参数，也能选择冻结其中一部分。多个组件可以共用一份优化器配置（Optimizer Profile），同时保留各自的学习率。
+
+### 为什么要搭配 Muon 和 AdamW
+
+[Muon](https://kellerjordan.github.io/posts/muon/) 对矩阵更新做近似正交化，主要面向隐藏层的权重矩阵。即使在同一层里，线性层的权重可能是二维矩阵，偏置却是一维向量。**能否使用 Muon 取决于参数的形状和用途，单看层号无法判断。**
+
+以 [Flux 全参预设](config/presets/component-flux-finetune-muon.toml) 为例，双流块和单流块都指定 Muon 为主优化器、AdamW 为备用优化器。加载模型后，DTS 逐个检查可训练参数。
+
+| 参数 | 这份预设如何更新 |
+| --- | --- |
+| 双流块和单流块中符合规则的隐藏层二维权重 | Muon，学习率 `1e-4` |
+| 同组中不符合条件的参数，如偏置 | AdamW，学习率 `1e-4` |
+| 输入与条件投影、输出层、调制与归一化等其他组 | AdamW，学习率 `5e-5` |
+
+DTS 只把模型规则允许的隐藏层二维权重交给 Muon。LoRA 还会检查适配器所挂载的原始线性层。卷积核、归一化向量等需要其他优化器。**备用优化器在训练前就分配好**。如果遇到不符合条件的可训练参数且没有指定备用方案，DTS 会报错并停止。
+
+实际分配可以在训练日志中核对。在 [SD3.5 Medium 的 R2 实验](docs/qg8-sd35-long-review.md)中，526 个可训练 LoRA 参数张量里，430 个由 Muon 更新，96 个由 AdamW 更新。这个比例只代表该次配置，不能据此推断画质提升。
+
+### 从内置预设开始
+
+即使全程使用 AdamW，分组也方便做对照实验。固定数据、种子和训练步数，每次只改变一个组件的学习率或冻结状态，就能比较这项改动对生成结果的影响。
+
+| 想验证的问题 | 可加载的预设 |
+| --- | --- |
+| 只训练注意力和前馈网络会怎样？ | [SDXL LoRA](config/presets/component-sdxl-lora-selective.toml) 仅训练这两组 U-Net 适配器，分别使用 AdamW `1e-4` 和 `7.5e-5` |
+| 能否给两个文本编码器单独调低学习率？ | [SDXL 全参](config/presets/component-sdxl-finetune-split-lr.toml) 给 U-Net Transformer 设 `1e-6`，两个文本编码器分别设 `5e-7` 和 `2.5e-7` |
+| 怎样保留 Qwen3，只在 DiT 内混用优化器？ | [Anima 全参](config/presets/component-anima-finetune-muon.toml) 冻结 Qwen3，在自注意力、交叉注意力和 MLP 中搭配 Muon 与 AdamW |
+
+1. 打开对应的训练页面，点击 **加载训练预设**，选择名称以 `Component` 开头的预设。也可以从已经能运行的 Standard 配置切换 **优化模式**（`optimization_mode`）到 `component`。
+2. 核对每组的训练开关、优化器配置和学习率。预设里的数值仅用于演示。使用 Muon 时，给需要回退的组件指定备用优化器。
+3. 在**参数预览**中检查分组规则和冲突。实际张量归属要等模型加载后才能确认。导出时保留完整的 `.dts.json` 配置包，断点续训时 DTS 会核对参数与优化器的对应关系。
+
+默认模式仍为 `standard`。切换、导入和断点续训的限制见 [Component 使用指南](docs/parameter-policy.md)。
+
+## Multi-Caption 一图多提示词
+
+同一张图可以既有一句自然语言描述，又有一组逗号分隔的标签。**每次训练读到这张图时，DTS 按权重抽取一组文字，再应用该组的处理规则。** 这样可以保留句子的语序，同时让标签随机打乱。改抽取比例只需修改组权重，无需复制图片或重写标注。
+
+### 让自然语言占 70%，标签占 30%
+
+假设图片是 `train/10_cat/01.jpg`。在同一目录新建 UTF-8 文件 `01.txt`，写入两行。
+
+```text
+A tabby cat sits on a windowsill in the morning sun.
+tabby cat, sitting, windowsill, morning sunlight
+```
+
+在 **Caption 模式** 中把 `caption_mode` 改为 `multi`，将 `multi_caption_storage` 设为 `multiline`。沿用默认的 `caption` 组，再添加 `tags` 组。两组都启用，文件扩展名保留 `.txt`。
+
+| 组名 | 行号 `line` | 抽取权重 `weight` | 组内处理 `processing` |
+| --- | ---: | ---: | --- |
+| `caption` | 1 | 7 | 关闭 `shuffle_caption`，保留完整句子 |
+| `tags` | 2 | 3 | 开启 `shuffle_caption`，随机打乱标签 |
+
+两组都有内容时，第一行的抽取概率是 `7 / (7 + 3) = 70%`。权重改为 `1` 和 `1` 就是等概率。短期结果会有波动，每十次不保证恰好七次抽到描述。行号从 1 开始，空行也占行号。
+
+只有启用、权重大于零且对当前图片有非空内容的组参与抽取。若某张图只有标签，就只用标签。没有任何可用组时，训练会报错并指出图片。这里的权重决定**选哪份标注**，与提示词内部的词语强调或图片重复次数无关。
+
+### 其他存储方式
+
+沿用上面的两组和权重，以下方式任选一种。
+
+- **多份 TXT**（`files`，默认）将描述写入 `01.txt`，标签写入 `01.tags.txt`。两组的 `extension` 分别填 `.txt` 和 `.tags.txt`。
+- **JSON**（`json`）将下方内容保存为 `train/captions.json`，在 `multi_caption_json_path` 选择该文件。两组的 `key` 分别填 `caption` 和 `tags`。
+
+```json
+{
+  "10_cat/01.jpg": {
+    "caption": "A tabby cat sits on a windowsill in the morning sun.",
+    "tags": "tabby cat, sitting, windowsill, morning sunlight"
+  }
+}
+```
+
+- **JSONL**（`jsonl`）在同一位置使用 `captions.jsonl`，每张图片一行。沿用相同的组键，默认用 `image` 指定图片。
+
+```json
+{"image":"10_cat/01.jpg","caption":"A tabby cat sits on a windowsill in the morning sun.","tags":"tabby cat, sitting, windowsill, morning sunlight"}
+```
+
+JSON 和 JSONL 默认以标注文件所在目录为根目录，用相对路径匹配图片。如果一个字段的值是数组，DTS 会按该组的分隔符拼接。需要分别抽取的版本请放在不同字段，分别建组。
 
 > [!IMPORTANT]
-> Diffusion Trainer Studio 基于 [Akegarasu/lora-scripts](https://github.com/Akegarasu/lora-scripts) 开发，并继续使用 [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) 的训练基础设施。仓库中大量上游代码继续保留原有许可证与署名。感谢 **秋葉 / Akegarasu**、**kohya-ss** 以及所有上游贡献者为本项目提供的基础。
+> Multi-Caption 可以配合 Standard 优化模式使用。请关闭文本编码器输出缓存 `cache_text_encoder_outputs` 和 `cache_text_encoder_outputs_to_disk`，否则无法随每次抽取更换文本条件。图像 Latent 缓存可以保留。当前不支持自定义 `dataset_class`。
 
-## v2.0.0 主要变化
+## 与秋葉上游的区别
 
-- 正式启用 **Diffusion Trainer Studio** 项目名称与独立品牌。
-- 按实际训练后端拆分 SD / SDXL / Flux / Chroma / Anima 的训练页面和配置语义。
-- 支持 Anima 与 Anima 2.9B 的 LoRA 和全参微调。
-- Anima 全参训练支持可选的 Qwen3 文本编码器联合微调。
-- Preview、Import、Export 与 Start 统一使用同一套 effective-config 管线。
-- 十个已验证训练后端支持可选的 Component-wise Parameter Policy，可按组件独立设置优化器、学习率与冻结状态，并在 Start 前 fail-closed 检查运行时兼容性。
-- Tagger 新增 AnimeTimm、DanbooruTagQuery、PixAI 等模型，同时保留原有 WD / CL 工作流。
-- 补充模型类型、训练目标、缓存、数据集与显存模式等组合的后端校验。
-- 增加训练页面、schema、API 与 trainer 路由的自动化契约测试。
+以 [LoRA-scripts `b3a66c6`](https://github.com/Akegarasu/lora-scripts/tree/b3a66c640533702bcd5bc5cc592fc03101fa42e0) 为准，上游已有 [SDXL 分块学习率](https://github.com/Akegarasu/lora-scripts/blob/b3a66c640533702bcd5bc5cc592fc03101fa42e0/scripts/dev/sdxl_train.py#L354-L426)和[多候选 TXT 和微调元数据中的 JSON 数组](https://github.com/Akegarasu/lora-scripts/blob/b3a66c640533702bcd5bc5cc592fc03101fa42e0/scripts/dev/README.md#L73-L74)。上游的分隔行方案[等概率抽取候选](https://github.com/Akegarasu/lora-scripts/blob/b3a66c640533702bcd5bc5cc592fc03101fa42e0/scripts/dev/library/dataset.py#L618-L630)。DTS 的扩展是按模型组件搭配优化器、为不同提示词组设置相对权重和独立处理规则。迁移标注时，请把分隔行或候选数组转换成上面的分组格式。
 
-过去的 SD-Trainer v1.x 更新日志属于上游项目，可前往 [Akegarasu/lora-scripts Releases](https://github.com/Akegarasu/lora-scripts/releases) 查看。本项目从 v2.0.0 起使用 Diffusion Trainer Studio 的版本体系。
+## 其他功能
+
+- Anima 和 Anima 2.9B 支持 LoRA 与全参微调，全参训练可选 Qwen3 文本编码器联合微调。
+- 配置预览、导入、导出和启动共用一套校验逻辑，检查模型、训练目标、数据集、缓存和显存选项是否兼容。
+- Tagger 支持 AnimeTimm、DanbooruTagQuery、PixAI 和原有 WD / CL 工作流。
+- 自动化测试覆盖训练页面、参数表单、API 和训练脚本的对应关系。
 
 ## 主要训练工作流
 
-| 模型家族 | LoRA / Network | 全参 / Finetune |
-| --- | --- | --- |
-| SD 1.5 / SD2 | 支持 | DreamBooth |
-| SDXL | 支持 | 支持 |
-| Flux | 支持 | 支持 |
-| Chroma | 支持 | — |
-| Anima / Anima 2.9B | 支持 | 支持 |
-| SD3 / SD3.5 | 支持 | — |
-| MOSS-Image Base / SFT | 实验性支持 | 实验性 DiT 全参 |
-| Krea 2 RAW | 实验性支持 | 实验性 DiT 全参 |
+| 模型家族 | LoRA / Network | 全参 / Finetune | Component 和 Multi-Caption |
+| --- | --- | --- | --- |
+| SD 1.5 / SD2 | 支持 | DreamBooth | 两个入口均支持 |
+| SDXL | 支持 | 支持 | 两个入口均支持 |
+| Flux | 支持 | 支持 | 两个入口均支持 |
+| Chroma | 支持 | — | LoRA |
+| Anima / Anima 2.9B | 支持 | 支持 | 两个入口均支持 |
+| SD3 / SD3.5 | 支持 | — | LoRA，见下方精度限制 |
+| MOSS-Image Base / SFT | 实验性支持 | 实验性 DiT 全参 | 暂不支持 |
+| Krea 2 RAW | 实验性支持 | 实验性 DiT 全参 | 暂不支持 |
 
-SD3.5 Medium 的 **Component Full-BF16 LoRA 仍为实验功能**，每次启动都需单独确认。可复现模式只覆盖 [R1 和 R2 两组配置](docs/qg7-sd35-reproducible.md)。[长程评审](docs/qg8-sd35-long-review.md)发现部分提示的主体细节会丢失，正式资格仍待确认。
+表中十个支持两项功能的训练入口各有配置限制。常规 BF16 混合精度与 Full-BF16 是不同选项。**SD3.5 Medium 的 Component Full-BF16 LoRA 仍为实验功能**，每次启动需单独确认。该路径要求缓存文本编码器输出，不能同时使用 Multi-Caption。可复现模式只覆盖 [R1 和 R2 两组配置](docs/qg7-sd35-reproducible.md)。[长程评审](docs/qg8-sd35-long-review.md)发现部分提示的主体细节会丢失，正式资格仍待确认。
 
-四个新增入口使用 Standard 模式。独立环境安装、模型文件和显存下限见 [MOSS-Image 与 Krea 2 RAW 训练指南](docs/moss-krea2.md)。
+MOSS-Image 和 Krea 2 的四个入口目前使用 Standard 模式，每张图配一份同名 `.txt`。独立环境安装、模型文件和显存下限见 [MOSS-Image 与 Krea 2 RAW 训练指南](docs/moss-krea2.md)。
 
 Anima 的 2.9B 模型、Block Swap、Qwen3 联合训练等额外说明见 [ANIMA.md](ANIMA.md)。
-
-按组件配置优化器与学习率的使用方法见 [Parameter Policy 指南](docs/parameter-policy.md)。Standard 仍是默认模式；Component 为显式启用，当前支持范围与限制以该指南中的十后端矩阵为准。
 
 ## WebUI
 
@@ -67,6 +155,24 @@ Anima 的 2.9B 模型、Block Swap、Qwen3 联合训练等额外说明见 [ANIMA
 当前项目继续固定使用上游预编译 frontend，并通过运行时注入的方式添加 DTS 自己的训练页面、导航与配置行为，而不是直接修改 frontend 子模块。这可以降低与上游 GUI 更新之间的冲突。
 
 ## 安装
+
+> [!IMPORTANT]
+> **只安装 `requirements.txt` 无法启用 MOSS-Image 或 Krea 2 训练。**
+> 请使用下方安装脚本配置 WebUI 和内置训练器。MOSS-Image 与 Krea 2 的四个实验性训练页面还需要独立的 DiffSynth 环境。两个环境使用不同版本的 PyTorch 和 Transformers，请勿混装。
+
+### 选择安装方式
+
+克隆仓库后，在项目根目录按需选择一条命令。选装 DiffSynth 需要支持 `--torch-backend` 的 [uv](https://docs.astral.sh/uv/getting-started/installation/)、CPython 3.11、兼容 CUDA 12.8 的驱动和原生支持 BF16 的 GPU。
+
+| 平台 | WebUI 和内置训练器 | 同时安装 DiffSynth |
+| --- | --- | --- |
+| Windows | `.\install.ps1` | `.\install.ps1 -WithDiffSynth` |
+| Windows 国内加速 | `.\install-cn.ps1` | `.\install-cn.ps1 -WithDiffSynth` |
+| Linux | `bash install.bash` | `bash install.bash --with-diffsynth` |
+
+**已经装好 WebUI？** 在项目根目录运行 `python tools/install_diffsynth.py` 即可单独补装或更新 `.venv-diffsynth`。Linux 可按实际情况使用 `python3`。安装器会读取[运行时锁文件](requirements-diffsynth.lock)和 [CUDA 版本锁文件](requirements-diffsynth-cu128.lock)。请勿在 WebUI 的 `venv` 中安装 `requirements-diffsynth.txt`。
+
+进入任意 MOSS-Image 或 Krea 2 训练页面，点击 **重新检测** 查看版本、CUDA 和 BF16 状态。模型权重需单独准备，训练前请先查看[模型文件与显存要求](docs/moss-krea2.md)。
 
 ### 必要环境
 
@@ -88,32 +194,12 @@ git submodule sync --recursive
 git submodule update --init --recursive
 ```
 
-### Windows
+### 启动 WebUI
 
-普通安装路径：
-
-```powershell
-.\install.ps1
-```
-
-中国大陆优化安装路径：
-
-```powershell
-.\install-cn.ps1
-```
-
-安装完成后启动 GUI：
-
-```powershell
-.\run_gui.ps1
-```
-
-### Linux
-
-```bash
-bash install.bash
-bash run_gui.sh
-```
+| 平台 | 命令 |
+| --- | --- |
+| Windows | `.\run_gui.ps1` |
+| Linux | `bash run_gui.sh` |
 
 ### Docker
 
@@ -156,7 +242,7 @@ TensorBoard 默认使用 `6006` 端口，也可以继续使用仓库中的 Tenso
 
 ## 项目沿革与致谢
 
-Diffusion Trainer Studio 的开发建立在多个上游项目之上：
+DTS 从 v2.0.0 起采用独立的项目名称和版本号。SD-Trainer v1.x 的历史更新可查阅 [LoRA-scripts Releases](https://github.com/Akegarasu/lora-scripts/releases)。感谢秋葉、kohya-ss 以及所有上游贡献者。
 
 - [Akegarasu/lora-scripts](https://github.com/Akegarasu/lora-scripts) — 原 LoRA-scripts / SD-Trainer 项目，作者 **秋葉 / Akegarasu**。
 - [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) — 项目大量训练脚本与模型架构实现的基础。

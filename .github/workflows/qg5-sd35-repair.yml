@@ -8,6 +8,7 @@ on:
       - "feature/qg7-sd35-reproducible"
       - "feature/qg8-sd35-long-run"
       - "feature/moss-krea2-standard"
+      - "feature/diffsynth-environment"
   pull_request:
     paths:
       - ".github/workflows/qg5-sd35-repair.yml"
@@ -24,9 +25,16 @@ on:
       - "scripts/diffsynth_train.py"
       - "tools/install_diffsynth.py"
       - "requirements-diffsynth.txt"
+      - "requirements-diffsynth*.lock"
+      - "mikazuki/diffsynth_status_ui.js"
+      - "install.ps1"
+      - "install-cn.ps1"
+      - "install.bash"
       - "tests/test_diffsynth_*.py"
       - "tests/test_training_page_routing.py"
       - "tests/test_multi_caption_backend_matrix.py"
+      - "tests/test_multi_caption_runtime_parity.py"
+      - "tests/test_stable_multi_caption_runtime.py"
       - "docs/moss-krea2.md"
       - "tools/sd35_stability_*.py"
       - "tools/run_sd35_stability_matrix.py"
@@ -65,6 +73,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Check Multi-Caption worker connections and cache behavior
+        run: >-
+          python -B -m unittest -v tests.test_multi_caption_runtime_parity
+          tests.test_stable_multi_caption_runtime.StableMultiCaptionResolverTests.test_inherited_sqlite_connection_is_reopened_for_new_pid
+          tests.test_stable_multi_caption_runtime.StableMultiCaptionResolverTests.test_resolver_is_spawn_pickle_safe_after_opening_sqlite_connection
       - name: Install pinned CPU runtime
         shell: bash
         run: |
@@ -91,6 +104,9 @@ jobs:
           python -m pip install "fastapi==0.95.1" "pydantic==1.10.27" "toml==0.10.2" "pandas==2.3.3" "opencv-python-headless==4.11.0.86" "httpx==0.24.1" "websockets==11.0.3"
           python -B -m unittest -v tests.test_diffsynth_ui tests.test_diffsynth_data tests.test_diffsynth_standard tests.test_training_page_routing tests.test_multi_caption_backend_matrix tests.test_gpu_runtime_contract tests.test_training_schema_overrides
 
+      - name: Verify installer opt-in, isolated status API and WebUI panel
+        run: python -B -m unittest -v tests.test_diffsynth_install_entrypoints tests.test_diffsynth_environment tests.test_diffsynth_status_ui tests.test_runtime_dependency_contract
+
   diffsynth-cpu:
     name: MOSS-Image and Krea 2 tiny DiT training (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -114,8 +130,8 @@ jobs:
           python-version: "3.11"
       - name: Install pinned optional worker in a separate job
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0" "torchvision==0.25.0"
-          python -m pip install -r requirements-diffsynth.txt
+          python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0+cpu" "torchvision==0.25.0+cpu"
+          python -m pip install --no-deps -r requirements-diffsynth.lock
           python -m pip check
           python -I scripts/diffsynth_train.py --check
       - name: Verify real reduced DiT updates, frozen encoders and checkpoint reload

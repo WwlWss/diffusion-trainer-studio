@@ -412,13 +412,16 @@ class MultiCaptionResolver:
         return self._conn
 
     def _candidates(self, image_path: str) -> dict[str, str]:
+        # A forked worker can inherit both the cache and its parent's SQLite
+        # handle. Reopen the handle for this PID even on the first cache hit.
+        connection = self._connection()
         image_key = self._identity(image_path)
         cached = self._candidate_cache.get(image_key)
         if cached is not None:
             self._candidate_cache.move_to_end(image_key)
             return cached
 
-        rows = self._connection().execute(
+        rows = connection.execute(
             "SELECT group_name, caption FROM captions WHERE image_key = ?",
             (image_key,),
         ).fetchall()

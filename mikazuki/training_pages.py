@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import re
 
 
@@ -50,7 +51,7 @@ def _diffsynth_page(model: str, title: str, mode: str) -> TrainingPage:
         train_type=f"{model}-{mode}",
         file_path=f"{mode}/{model}.md",
         description=(
-            f"实验功能，需独立安装 DiffSynth-Studio。{target}，冻结文本编码器和 VAE。"
+            f"实验功能，使用独立的 DiffSynth-Studio 环境。{target}，冻结文本编码器和 VAE。"
             "使用单卡 BF16 混合精度，每批一张图。"
         ),
     )
@@ -141,17 +142,25 @@ def page_content_js(page: TrainingPage) -> str:
     anchor = re.sub(r"[^a-z0-9-]+", "-", page.slug.lower()).strip("-") or "training"
     anchor_json = _json_string("#" + anchor)
     anchor_id = _json_string(anchor)
+    # Only the four dedicated pages load the optional environment check.
+    status_import = status_node = ""
+    if page in DIFFSYNTH_PAGES:
+        status_import = 'import Status from "./diffsynth-status.js";'
+        status_node = 'v(Status),'
     return (
-        'import{_ as o,o as t,c as a,a as e,b as l}from"./app.547295de.js";'
+        'import{_ as o,o as t,c as a,a as e,b as l,d as v}from"./app.547295de.js";'
+        f'{status_import}'
         f'const r={{}},s=e("h1",{{id:{anchor_id},tabindex:"-1"}},'
         f'[e("a",{{class:"header-anchor",href:{anchor_json},"aria-hidden":"true"}},"#"),l({title})],-1),'
-        f'c=e("p",null,{description},-1),n=[s,c];'
-        'function d(u,i){return t(),a("div",null,n)}'
+        f'c=e("p",null,{description},-1);'
+        f'function d(){{return t(),a("div",null,[s,{status_node}c])}}'
         'var h=o(r,[["render",d],["__file","runtime-training-page.vue"]]);export{h as default};\n'
     )
 
 
 def virtual_asset(asset_name: str) -> str | None:
+    if asset_name == "diffsynth-status.js":
+        return Path(__file__).with_name("diffsynth_status_ui.js").read_text(encoding="utf-8")
     for page in VIRTUAL_TRAINING_PAGES:
         if asset_name == page.data_asset:
             return page_data_js(page)

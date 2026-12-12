@@ -122,7 +122,7 @@ DTS ships a deliberately small example set rather than ten redundant
 - **Flux Full — Muon + AdamW fallback**: demonstrates eligibility routing across
   the six Flux full components.
 - **Anima Full — DiT Muon + AdamW fallback**: demonstrates DiT component routing
-  while keeping Qwen3 and the optional LLM Adapter frozen.
+  with Qwen3 frozen and the LLM Adapter assigned to AdamW.
 - **SDXL Full — U-Net / Text Encoder split LR**: demonstrates independent U-Net
   subcomponent and TE learning rates.
 - **SDXL LoRA — selective U-Net**: demonstrates component freeze plus different
@@ -195,7 +195,11 @@ Two blocker classes are intentionally different.
 These are combinations that may work in Standard mode but are not yet qualified
 with Component ownership/checkpoint semantics. Current examples include:
 
-- full FP16 / full BF16;
+- full FP16 and most full BF16 configurations. The [execution checks](../mikazuki/parameter_policy_execution.py)
+  allow specific SD1.x LoRA and SDXL Base stock LoRA configurations. SD3.5
+  Medium LoRA has a separate [experimental path](qg7-sd35-reproducible.md)
+  requiring explicit confirmation and cached text encoder outputs, which
+  excludes Multi-Caption.
 - FP8 base / FP8 base U-Net;
 - `torch_compile` and Anima per-block compile;
 - DeepSpeed;
@@ -245,11 +249,10 @@ For new workflows, a useful pattern is to configure a working Standard run
 first, Preview it, then switch to Component and let the exact bootstrap seed the
 policy before making component-specific changes.
 
-## Phase D1: SDXL Base stock-LoRA full-BF16 qualification (candidate)
+## Phase D1: SDXL Base stock LoRA with Full-BF16
 
-This work is an **independent backend promotion** from SD1.x LoRA. Until its
-same-exact-head physical CUDA evidence passes and the PR is merged, this is a
-review candidate, **not an approved production release**.
+SDXL Base stock LoRA and SD1.x LoRA have separate Full-BF16 qualifications.
+The SDXL checks below apply only to the supported Base configuration.
 
 - Canonical trainer: `scripts/stable/sdxl_train_network.py` with `networks.lora`,
   single-GPU SDXL **Base** checkpoint, `--mixed_precision bf16 --full_bf16`.
@@ -271,11 +274,9 @@ review candidate, **not an approved production release**.
   execution identities. It also compares the **real saved LoRA safetensors**
   across steps, requiring changes in U-Net, TE1, TE2 and 3x3 Conv weights in
   **both** SDXL cases.
-- SDXL full-BF16 with Text Encoder gradient checkpointing is **not** included:
-  the inherited stock trainer currently sets base Text Encoder embedding
-  `requires_grad=True` when gradient checkpointing is enabled, which is not
-  tracked by the adapter-only Parameter Policy ownership root. This variant
-  stays fail-closed until it receives a separate identity and backward audit.
+- SDXL Component Full-BF16 LoRA currently blocks `gradient_checkpointing`.
+  When training text encoder adapters, the stock trainer can also enable
+  gradients for base embeddings outside the adapter policy.
 - TE output caching must remain off when training both Text Encoders. Latent
   caching is allowed under its existing dataset constraints. Qualifying at
   512x512 does **not** qualify a 1024x1024 performance/memory target,
