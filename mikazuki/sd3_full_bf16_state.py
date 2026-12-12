@@ -65,6 +65,28 @@ def checked_sd3_step_values(child_state, spec) -> list[int]:
     return sorted(clocks)
 
 
+def validate_saved_adapter(directory, network):
+    """Check raw tensors before Accelerate can cast or copy them into the live LoRA."""
+    from pathlib import Path
+    import torch
+    from safetensors import safe_open
+
+    path = Path(directory) / "model.safetensors"
+    if not path.is_file():
+        raise ValueError("SD3 Full-BF16 resume requires model.safetensors.")
+    expected = network.state_dict()
+    with safe_open(path, framework="pt", device="cpu") as saved:
+        if not expected or set(saved.keys()) != set(expected):
+            raise ValueError("SD3 checkpoint adapter keys differ from the active LoRA.")
+        for name, current in expected.items():
+            tensor = saved.get_tensor(name)
+            if (tensor.shape != current.shape or tensor.dtype != torch.bfloat16
+                    or not torch.isfinite(tensor).all()):
+                raise ValueError(f"Invalid SD3 Full-BF16 adapter tensor {name!r}.")
+            if name.endswith(".alpha") and (tensor.ndim != 0 or tensor.item() != 4):
+                raise ValueError(f"SD3 checkpoint {name!r} must have alpha=4.")
+
+
 def validate_saved_children(directory, composite, progress):
     """Inspect disk state before Torch can cast tensors or fill missing fields."""
     from pathlib import Path
@@ -99,6 +121,8 @@ def validate_saved_children(directory, composite, progress):
         for row in saved["state"].values():
             if any(not torch.isfinite(t).all() for t in row.values() if isinstance(t, torch.Tensor)):
                 raise ValueError(f"SD3 optimizer {name!r} contains a nonfinite buffer.")
+            if spec.optimizer_type == "AdamW" and (row["exp_avg_sq"] < 0).any():
+                raise ValueError(f"SD3 AdamW {name!r} contains a negative second moment (exp_avg_sq).")
         state = sch["children"][name]["state_dict"]
         rates = [g.learning_rate for g in spec.groups]
         if (not isinstance(state, Mapping)

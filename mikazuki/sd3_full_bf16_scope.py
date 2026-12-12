@@ -416,6 +416,16 @@ def sd3_full_bf16_config_blockers(
                     and type(value) is not int)):
             problems.append(f"SD3 Full-BF16 requires {flag}={expected}.")
 
+    # Resume rebuilds the in-memory caches. VAE encoding draws noise per
+    # batch, so changing the cache batch size can change latents at a fixed
+    # seed. The text encoder's None default inherits train_batch_size=1.
+    for field in ("vae_batch_size", "text_encoder_batch_size"):
+        value = effective_config.get(field, 1)
+        if field == "text_encoder_batch_size" and value is None:
+            continue
+        if type(value) is not int or value != 1:
+            problems.append(f"SD3 Full-BF16 {case} requires {field}=1.")
+
     for field, expected in (
         ("network_dim", 4),
         ("network_alpha", 4),

@@ -257,6 +257,38 @@ else:
         subprocess.run([sys.executable, "-B", "-c", code], check=True,
                        env=dict(os.environ, ACCELERATE_GRADIENT_ACCUMULATION_STEPS="1"))
 
+    def test_raw_adapter_before_accelerate_casts_or_copies(self):
+        import torch
+        from safetensors.torch import save_file
+        from mikazuki.sd3_full_bf16_state import validate_saved_adapter
+
+        module = torch.nn.Linear(3, 4, bias=False, dtype=torch.bfloat16)
+        module.register_buffer("alpha", torch.tensor(4, dtype=torch.bfloat16))
+        network = torch.nn.ModuleDict({"adapter": module})
+        valid = network.state_dict()
+        weight = valid["adapter.weight"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.safetensors"
+            with self.assertRaisesRegex(ValueError, "model.safetensors"):
+                validate_saved_adapter(tmp, network)
+            save_file(valid, str(path))
+            validate_saved_adapter(tmp, network)
+            for reason, state in (
+                ("missing", {"adapter.weight": weight}),
+                ("extra", dict(valid, extra=weight.clone())),
+                ("shape", {**valid, "adapter.weight": weight[:1]}),
+                ("dtype", {**valid, "adapter.weight": weight.float()}),
+                ("nan", {**valid, "adapter.weight": torch.full_like(weight, float("nan"))}),
+                ("alpha", {**valid, "adapter.alpha": torch.tensor(8, dtype=torch.bfloat16)}),
+            ):
+                with self.subTest(reason=reason):
+                    save_file(state, str(path))
+                    with self.assertRaises(ValueError):
+                        validate_saved_adapter(tmp, network)
+        source = (Path(__file__).resolve().parents[1] / "scripts/dev/train_network.py").read_text(encoding="utf-8")
+        check = source.index("validate_saved_adapter(args.resume, accelerator.unwrap_model(network))")
+        self.assertLess(check, source.index("train_util.resume_from_local_or_hf_if_specified("))
+
     def test_raw_adamw_and_scheduler_files_before_torch_casts(self):
         from types import SimpleNamespace as NS
         import torch
@@ -292,6 +324,7 @@ else:
                 (clock, "_last_lr", [0.75]), (clock, "last_epoch", True), (clock, "_step_count", 1),
                 (row, "exp_avg", row["exp_avg"].float()),
                 (row, "exp_avg", torch.full_like(param, float("nan"))),
+                (row, "exp_avg_sq", -torch.ones_like(param)),
             ):
                 with self.subTest(field=name), patch.dict(target, {name: value}), self.assertRaises(ValueError):
                     validate()

@@ -1211,7 +1211,8 @@ class NetworkTrainer:
             from mikazuki.sd3_full_bf16_order import register_order_hooks
             register_order_hooks(accelerator, train_dataloader, sd3_order)
         if sd3_order is not None and args.resume:
-            from mikazuki.sd3_full_bf16_state import read_rng_state, verify_restored_rng
+            from mikazuki.sd3_full_bf16_state import read_rng_state, validate_saved_adapter, verify_restored_rng
+            validate_saved_adapter(args.resume, accelerator.unwrap_model(network))
             expected_rng = read_rng_state(args.resume)
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
         if sd3_order is not None and args.resume:

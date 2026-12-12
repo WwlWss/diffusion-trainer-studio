@@ -265,9 +265,9 @@ def prepare_request_config(
     # Inspect Trainer tables after extracting editor dictionaries. Optimizer
     # profile names can legitimately match a Trainer option. Reject Standard
     # opt-ins before launch can stage files, respecting custom TOML precedence.
-    from mikazuki.training_rehydrate import checked_sd3_overrides
+    from mikazuki.training_rehydrate import check_component_trainer_tables, checked_sd3_overrides
 
-    overrides = checked_sd3_overrides(config, custom_overrides)
+    overrides = checked_sd3_overrides(config, custom_overrides, component=policy is not None)
     if policy is None and overrides.get("sd3_reproducible", config.get("sd3_reproducible")) is True:
         raise ValueError("sd3_reproducible requires SD3.5 Medium Component Full-BF16.")
     sidecars, prompt_warnings = prepare_prompt_fields(config, page_type)
@@ -292,12 +292,10 @@ def prepare_request_config(
         )
         if problems:
             raise ValueError(problems[0])
-        # Trainer TOML sections flatten into the same namespace as the
-        # validated values and could replace the policy, seed or mode.
-        if prepared.config["sd3_reproducible"] is True:
-            for key, value in prepared.config.items():
-                if isinstance(value, dict):
-                    raise ValueError(f"sd3_reproducible requires flat Trainer TOML, found table [{key}].")
+    # A TOML section can shadow any value used for admission once the
+    # Trainer flattens it, even when reproducible mode is off or absent.
+    if policy is not None:
+        check_component_trainer_tables(prepared.config)
 
     effective_policy_path = prepared.config.get("parameter_policy_config")
     if policy_path is None and effective_policy_path not in (None, ""):

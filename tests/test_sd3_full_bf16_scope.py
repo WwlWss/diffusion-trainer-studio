@@ -359,6 +359,41 @@ class SD3C2AScopeContractTests(unittest.TestCase):
             config_[field] = defaults[field]
             self.assertEqual(sd3.sd3_full_bf16_config_blockers(make_policy(), config_), [])
 
+    def test_r1_r2_cache_batches_preserve_reference_inputs(self):
+        for policy, accumulation in ((make_policy(), 1), (r2_policy(), 2)):
+            for reproducible in (False, True):
+                spec = config(self.model, accumulation=accumulation)
+                spec["sd3_reproducible"] = reproducible
+                for cache in ({}, {"vae_batch_size": 1, "text_encoder_batch_size": None},
+                              {"vae_batch_size": 1, "text_encoder_batch_size": 1}):
+                    with self.subTest(accumulation=accumulation, reproducible=reproducible, cache=cache):
+                        self.assertEqual(sd3.sd3_full_bf16_config_blockers(policy, {**spec, **cache}), [])
+                for field in ("vae_batch_size", "text_encoder_batch_size"):
+                    for value in (2, 0, -1, True, 1.0, "1", None):
+                        if field == "text_encoder_batch_size" and value is None:
+                            continue
+                        with self.subTest(accumulation=accumulation, reproducible=reproducible,
+                                          field=field, value=value):
+                            issues = sd3.sd3_full_bf16_config_blockers(policy, {**spec, field: value})
+                            self.assertIn(field, " ".join(issues))
+
+    def test_direct_trainer_rejects_changed_cache_batches_before_model_read(self):
+        from mikazuki.direct_trainer_admission_intent import DirectTrainerAdmissionIntent
+        from mikazuki.parameter_policy_admission import prepare_direct_trainer_admission
+
+        sidecar = self.root / "policy.json"
+        sidecar.write_text(serialize_parameter_policy(make_policy())[1], encoding="utf-8")
+        spec = dict(config(self.model), parameter_policy_config=str(sidecar), sd3_reproducible=True)
+        for field in ("vae_batch_size", "text_encoder_batch_size"):
+            with self.subTest(field=field):
+                snapshot = prepare_direct_trainer_admission(
+                    str(sidecar), train_type="sd3-lora", effective_config={**spec, field: 2},
+                    admission_intent=DirectTrainerAdmissionIntent(True),
+                )
+                self.assertEqual(snapshot.admission.status, "blocked")
+                self.assertIn(field, " ".join(snapshot.admission.runtime_blockers))
+                self.reader.assert_not_called()
+
     def test_reference_optimizer_arguments_and_rates_are_strict(self):
         r1 = make_policy()
         r2 = r2_policy()

@@ -20,7 +20,7 @@ from mikazuki.training_gui_args import (
 )
 
 
-def checked_sd3_overrides(config: dict, custom: dict) -> dict:
+def checked_sd3_overrides(config: dict, custom: dict, *, component: bool) -> dict:
     """Keep UI controls unambiguous before applying the final TOML overlay."""
     nested = config.get("__ui_custom_overrides", {})
     if not isinstance(nested, dict):
@@ -33,15 +33,28 @@ def checked_sd3_overrides(config: dict, custom: dict) -> dict:
             raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
         if type(source.get("sd3_reproducible", False)) is not bool:
             raise ValueError("sd3_reproducible must be a boolean.")
-        # The Trainer flattens TOML tables into its argparse namespace. A
-        # section must not turn on either control behind the preview's back.
+        # The Trainer flattens TOML tables into its argparse namespace.
+        # Even Standard jobs must not acquire a sidecar or Host-only
+        # controls this way, including before launch-time staging.
         for section in source.values():
             if isinstance(section, dict):
                 if "experimental_full_bf16_ack" in section:
                     raise ValueError("experimental_full_bf16_ack is a per-run confirmation, forbidden in TOML.")
                 if "sd3_reproducible" in section:
                     raise ValueError("sd3_reproducible must be a top-level boolean.")
+                if not component:
+                    for field in ("parameter_policy_config", "multi_caption_config", "admission", "admission_intent"):
+                        if field in section:
+                            raise ValueError(f"{field} is Host-owned and cannot appear in a Trainer TOML table.")
     return custom or nested
+
+
+def check_component_trainer_tables(config: dict) -> None:
+    """Only inspect Trainer fields, after removing the GUI editor dictionaries."""
+    for key, value in config.items():
+        if isinstance(value, dict):
+            mode = "sd3_reproducible" if config.get("sd3_reproducible") is True else "Component"
+            raise ValueError(f"{mode} requires flat Trainer TOML, found table [{key}].")
 
 
 def _extract_arg(args: list[str], key: str) -> tuple[object | None, list[str]]:
@@ -138,7 +151,10 @@ def rehydrate_trainer_config(
     if effective_config.get("model_train_type") in TRAIN_TYPES:
         raise ValueError("请在匹配的 MOSS-Image 或 Krea 2 页面导入。")
     config = deepcopy(effective_config)
-    overrides = checked_sd3_overrides(config, parse_ui_custom_params(config.get("ui_custom_params")))
+    overrides = checked_sd3_overrides(
+        config, parse_ui_custom_params(config.get("ui_custom_params")),
+        component=bool(config.get("parameter_policy_config")),
+    )
     if "sd3_reproducible" in overrides:
         raise ValueError("Imported Trainer TOML must specify sd3_reproducible at the top level.")
     parameter_policy_path = config.pop("parameter_policy_config", None)
@@ -148,6 +164,7 @@ def rehydrate_trainer_config(
     if blockers:
         raise ValueError(blockers[0])
     if parameter_policy_path:
+        check_component_trainer_tables({**config, **overrides})
         path_key = str(parameter_policy_path)
         sidecar_content = (sidecars or {}).get(path_key)
         if sidecar_content is None:

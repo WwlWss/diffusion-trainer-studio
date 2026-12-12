@@ -14,7 +14,7 @@ from mikazuki.frontend_training_patch import patch_training_layout_js
 from mikazuki.training_config import RequestAdmissionIntent
 from mikazuki.training_rehydrate import rehydrate_trainer_config
 from tests.test_parameter_policy_qg2a2_api_red import _api_function, _helper_function, _Request
-from tests.test_parameter_policy_request_contract import _real_prepare_request
+from tests.test_parameter_policy_request_contract import _component_gui_config, _real_prepare_request
 from tests.test_sd3_full_bf16_scope import config, make_policy, r2_policy
 
 
@@ -137,22 +137,56 @@ class SD3ReproducibleRequests(unittest.TestCase):
             bundle = dict(format="dts-training-bundle-v1", toml=text, train_type=SD3)
             response = asyncio.run(rehydrate(_Request(dict(train_type=SD3, config=bundle))))
             self.assertEqual(response.status, "fail")
+        job = _real_prepare_request()(gui(), SD3)
+        policy_path = job.config["parameter_policy_config"]
+        bundle = dict(
+            format="dts-training-bundle-v1", train_type=SD3, sidecars=job.sidecars,
+            toml=f'parameter_policy_config="{policy_path}"\n[training]\nnetwork_dim=256',
+        )
+        response = asyncio.run(rehydrate(_Request(dict(train_type=SD3, config=bundle))))
+        self.assertEqual(response.status, "fail")
+        self.assertIn("[training]", response.message)
         self.assertEqual(writes, [])
 
-    def test_reproducible_rejects_tables_after_removing_policy_editor(self):
+    def test_component_rejects_tables_after_removing_policy_editor(self):
         writes = []
         prepare = _real_prepare_request(materialize_sidecars=writes.append)
-        for override in ("seed=123", 'parameter_policy_config="other.json"'):
+        for page, raw, message in (
+            (SD3, gui(sd3_reproducible=True, ui_custom_params="[training]\nseed=123"), "sd3_reproducible"),
+            (SD3, gui(sd3_reproducible=True, ui_custom_params='[training]\nparameter_policy_config="other.json"'), "sd3_reproducible"),
+            (SD3, gui(sd3_reproducible=False, ui_custom_params="[training]\nnetwork_dim=256"), "Component"),
+            (SD3, gui(training={"full_bf16": False}), "Component"),
+            ("sdxl-lora", _component_gui_config(
+                "sdxl-lora", ["unet.attention.adapter"], ui_custom_params='[training]\nparameter_policy_config=""',
+            ), "Component"),
+        ):
             for purpose in ("preview", "export", "start"):
                 start = purpose == "start"
-                raw = gui(sd3_reproducible=True, ui_custom_params=f"[training]\n{override}")
-                with self.subTest(purpose=purpose, override=override), self.assertRaisesRegex(
-                    ValueError, r"sd3_reproducible.*\[training\]"
+                consent = RequestAdmissionIntent(True, "webui_start") if start and page == SD3 else None
+                with self.subTest(page=page, purpose=purpose, mode=message), self.assertRaisesRegex(
+                    ValueError, rf"{message}.*\[training\]"
                 ):
-                    prepare(raw, SD3, launch=start, admission_purpose=purpose,
-                            admission_intent=RequestAdmissionIntent(True, "webui_start"),
-                            materialize=purpose != "preview")
+                    prepare(deepcopy(raw), page, launch=start, admission_purpose=purpose,
+                            admission_intent=consent, materialize=purpose != "preview")
         self.assertEqual(writes, [])
+
+    def test_standard_tables_cannot_add_host_controls_or_sidecars(self):
+        writes = []
+        prepare = _real_prepare_request(materialize_sidecars=writes.append)
+        for key in ("parameter_policy_config", "multi_caption_config", "admission", "admission_intent"):
+            text = f'[training]\n{key}="injected"'
+            for raw in (tomllib.loads(text), {"ui_custom_params": text},
+                        {"__ui_custom_overrides": tomllib.loads(text)}):
+                with self.subTest(raw=raw):
+                    with self.assertRaisesRegex(ValueError, key):
+                        rehydrate_trainer_config(raw, SD3)
+                    with self.assertRaisesRegex(ValueError, key):
+                        prepare(raw, SD3, launch=True, materialize=True)
+        self.assertEqual(writes, [])
+        plain = {"training": {"seed": 42}}
+        restored = rehydrate_trainer_config(plain, SD3)
+        for raw in (restored, {"ui_custom_params": "[training]\nseed=42"}):
+            self.assertEqual(prepare(raw, SD3).config["training"], plain["training"])
 
     @unittest.skipUnless(LAYOUT.is_file() and shutil.which("node"), "needs the pinned frontend and Node")
     def test_checkbox_uses_current_preview_and_never_confirms(self):
