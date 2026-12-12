@@ -81,6 +81,8 @@ def require_sr2_events(text):
 def sr2_program(text):
     """Extract the actual enabled single Python execution step, not comments."""
     require_sr2_events(text)
+    from tests.qg2mr_sr2_e2_workflows import workflow, require_execution
+    require_execution(workflow(text), SR2_JOB)
     job = _enabled_job(text, SR2_JOB)
     lines = job.splitlines()
     hits = [i for i, line in enumerate(lines) if line == "      - name: " + STRICT_STEP]
@@ -129,20 +131,17 @@ def require_integrated_workflow(text):
     for event in ("push", "pull_request"):
         if frozen.covers(ev[event], required):
             raise AssertionError(f"Integrated missing input: {event}")
-    host = _enabled_job(text, "host-contract")
-    if not frozen.actual_command(host, INTEGRATED_COMMAND):
-        raise AssertionError("Integrated strict GREEN not actually wired")
-    if not frozen.actual_command(_enabled_job(text, "host-partition"),
-                                 "python -m tests.qg2mr_sr2_e2_c1_contract host"):
-        raise AssertionError("Inherited Host execution lost")
-    cpu = _enabled_job(text, "r2-cpu")
-    for command in (
+    from tests.qg2mr_sr2_e2_workflows import workflow, require_execution, require_commands
+
+    data = workflow(text)
+    require_commands(require_execution(data, "host-contract"), [INTEGRATED_COMMAND])
+    host = require_execution(data, "host-partition", submodules="recursive")
+    require_commands(host, ["python -m tests.qg2mr_sr2_e2_c1_contract host"])
+    require_commands(require_execution(data, "r2-cpu"), [
         frozen.CPU_COMMAND + "helper", frozen.CPU_COMMAND + "fsr",
         "python -m tests.qg2mr_sr2_e2_runner inherited-cpu",
         "python -m tests.qg2mr_sr2_e2_c2_contract partition-parity",
-    ):
-        if not frozen.actual_command(cpu, command):
-            raise AssertionError(f"Inherited CPU execution lost: {command}")
+    ])
 
 
 class PermanentBehavior(unittest.TestCase):

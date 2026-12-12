@@ -229,13 +229,54 @@ def require_snapshot(name, text):
         raise AssertionError(f"Reviewed event/header snapshot changed: {name}")
 
 
+# Protect the actual job identities separately from historical artifact bytes.
+LIVE_JOBS = {
+    "qg1b3-qg2-admission-host.yml": ("admission-host",),
+    "qg1b3a-admission-adapter-host.yml": ("adapter-scoped-host",),
+    "qg1b3b-fsr-runner.yml": ("runner-label-contract",),
+    "qg1b3b-typed-migration-host.yml": ("migration",),
+    "qg2a1-request-intent-host.yml": ("request-intent",),
+    "qg2a1-sr1-host.yml": ("sr1",),
+    "qg2a2-api-host.yml": ("frontend-smoke", "a2-host"),
+    "qg2b2-cli-intent-host.yml": ("cli-intent-host",),
+    "qg2b3a-policy-snapshot-host.yml": ("policy-snapshot-host",),
+    "qg2b3b-early-bridge-host.yml": ("b3b-exact-red",),
+    "qg2b3b-sr1-dynamic-host.yml": ("sr1",),
+    "qg2b3c-late-session-host.yml": ("b3c-exact",),
+    "qg2b3c-sr1-cpu-runtime.yml": ("exact-host-red", "real-cpu-torch-red"),
+    "qg2b4-0-b312-contract-red.yml": ("b312-exact-red",),
+    "qg2b4a1-api-handoff-red.yml": ("b4a1-exact-red",),
+    "qg2b4fsr-sr1-ci.yml": ("sr1-ci-exact",),
+    "qg2b4l1-launcher-transport-red.yml": ("b4l1-exact",),
+    "anima-qwen3-review.yml": ("validate", "parameter-policy-runtime-smoke"),
+}
+
+
+def require_live(name, text):
+    from tests.qg2mr_sr2_e2_workflows import workflow, require_execution
+
+    require_events(name, text)
+    data = workflow(text)
+    if name != ANIMA and data.get("permissions") != {"contents": "read"}:
+        raise AssertionError(f"Expected read-only workflow permissions: {name}")
+    if not set(LIVE_JOBS[name]) <= set(data["jobs"]):
+        raise AssertionError(f"Required job removed: {name}")
+    for key in LIVE_JOBS[name]:
+        submodules = {"frontend-smoke": "true", "validate": "recursive"}.get(key, "false")
+        job = require_execution(data, key, dual_os=name != ANIMA, submodules=submodules)
+        if not any(s.get("run", "").startswith(("python - <<'PY'", "python -m unittest"))
+                   for s in job["steps"]):
+            raise AssertionError(f"Missing Python test execution: {name}:{key}")
+
+
 class LifecycleBehavior(unittest.TestCase):
     def test_c3101_eighteen_historical_workflow_event_and_job_snapshots(self):
         self.assertEqual(set(SNAPSHOT), set(frozen.LIFECYCLE[:-1]) | {ANIMA})
         self.assertEqual(len(SNAPSHOT), 18)
         for name in SNAPSHOT:
             with self.subTest(workflow=name):
-                require_snapshot(name, source(name))
+                # D903 separately checks the historical digests at the original commit.
+                require_live(name, source(name))
 
     def test_c3102_all_explicit_job_inputs_and_old_pr_contracts(self):
         for name in SNAPSHOT:
@@ -289,7 +330,7 @@ class LifecycleBehavior(unittest.TestCase):
     def test_c3107_negative_mutations_of_actual_migrated_workflows(self):
         name = "qg2b4a1-api-handoff-red.yml"
         text = source(name)
-        require_snapshot(name, text)
+        require_live(name, text)
         no_main = text.replace("      - main\n", "", 1)
         no_dep = text.replace('      - "tests/test_parameter_policy_qg2b4l1_launcher_red.py"\n', "", 1)
         disabled = text.replace("    runs-on:", "    if: false\n    runs-on:", 1)
@@ -299,7 +340,7 @@ class LifecycleBehavior(unittest.TestCase):
             with self.subTest(mutation=label):
                 self.assertNotEqual(text, mutated)
                 with self.assertRaises((AssertionError, RuntimeError, ValueError)):
-                    require_snapshot(name, mutated)
+                    require_live(name, mutated)
         name = "qg1b3b-fsr-runner.yml"
         text = source(name)
         narrowed = text.replace("  pull_request:\n",
