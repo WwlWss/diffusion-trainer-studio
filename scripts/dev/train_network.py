@@ -550,6 +550,7 @@ class NetworkTrainer:
         # B3-B first Host gate runs before tokenizer/strategy initialization,
         # dataset, logging, Accelerator and model allocation.
         admission_snapshot = None
+        sd3_experiment = False
         if parameter_policy_requested:
             if type(admission_intent) is not DirectTrainerAdmissionIntent:
                 raise ValueError("Component Direct Trainer requires a typed one-shot admission intent.")
@@ -582,7 +583,10 @@ class NetworkTrainer:
         use_dreambooth_method = args.in_json is None
         use_user_config = args.dataset_config is not None
 
-        if args.seed is None:
+        if sd3_experiment:
+            from mikazuki.sd3_full_bf16_order import resolve_order_seed
+            args.seed = resolve_order_seed(args.seed, args.resume)
+        elif args.seed is None:
             args.seed = random.randint(0, 2**32)
         set_seed(args.seed)
 
@@ -649,6 +653,14 @@ class NetworkTrainer:
                 args.multi_caption_config,
                 train_dataset_group,
                 val_dataset_group,
+            )
+
+        sd3_order = None
+        if sd3_experiment:
+            from mikazuki.sd3_full_bf16_order import bind_order
+            sd3_order = bind_order(
+                train_dataset_group, seed=args.seed,
+                accumulation=args.gradient_accumulation_steps, resume=args.resume,
             )
 
         current_epoch = Value("i", 0)
@@ -963,7 +975,9 @@ class NetworkTrainer:
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
-            shuffle=True,
+            # SD3 already shuffles both bucket indices and samples by seed
+            # and epoch. Do not add a second, process-RNG-dependent sampler.
+            shuffle=sd3_order is None,
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
@@ -1177,12 +1191,16 @@ class NetworkTrainer:
         )
 
         # resumeする
+        if sd3_order is not None:
+            from mikazuki.sd3_full_bf16_order import register_order_hooks
+            register_order_hooks(accelerator, train_dataloader, sd3_order)
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
         if parameter_policy_session is not None:
             parameter_policy_session.assert_runtime_contract(
                 phase="post_resume",
                 accelerator=accelerator,
                 optimizer=optimizer,
+                scheduler=lr_scheduler,
             )
 
         # epoch数を計算する
@@ -1630,6 +1648,10 @@ class NetworkTrainer:
         for epoch in range(epoch_to_start, num_train_epochs):
             accelerator.print(f"\nepoch {epoch+1}/{num_train_epochs}\n")
             current_epoch.value = epoch + 1
+            if sd3_order is not None:
+                # The collator runs after __getitem__. Shuffle *before* the
+                # first fetch, including Accelerate's one-batch lookahead.
+                train_dataloader.dataset.set_current_epoch(current_epoch.value)
 
             metadata["ss_epoch"] = str(epoch + 1)
 

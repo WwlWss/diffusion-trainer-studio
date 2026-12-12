@@ -1283,11 +1283,18 @@ class ParameterPolicyTrainerSession:
                 raise ParameterPolicyTrainerRuntimeError(
                     f"Checkpoint progress Profile {profile_name!r} has invalid step_values."
                 )
+        if self.train_type == "sd3-lora":
+            from mikazuki.sd3_full_bf16_order import validate_progress
+            try:
+                validate_progress(input_dir, payload)
+            except ValueError as exc:
+                raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
         return dict(payload)
 
     def _verify_pending_resume_progress(
         self,
         optimizer: object,
+        scheduler: object | None = None,
     ) -> None:
         pending = self._pending_resume_progress
         if pending is None:
@@ -1305,6 +1312,15 @@ class ParameterPolicyTrainerSession:
                 "Loaded optimizer progress does not match the resume checkpoint "
                 "progress evidence."
             )
+        if self.train_type == "sd3-lora":
+            from mikazuki.sd3_full_bf16_order import check_scheduler_clock
+            composite = _unwrap_composite_scheduler(scheduler)
+            if composite is None:
+                raise ParameterPolicyTrainerRuntimeError("SD3 resume requires the loaded scheduler.")
+            try:
+                check_scheduler_clock(composite.state_dict(), pending["scheduler"]["last_epoch"])
+            except ValueError as exc:
+                raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
         checkpoint_id = pending.get("checkpoint_id")
         if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
             raise ParameterPolicyTrainerRuntimeError(
@@ -1320,6 +1336,7 @@ class ParameterPolicyTrainerSession:
         phase: str,
         accelerator: object | None = None,
         optimizer: object | None = None,
+        scheduler: object | None = None,
     ) -> None:
         phase_name = str(phase or "").strip()
         if not phase_name:
@@ -1349,7 +1366,7 @@ class ParameterPolicyTrainerSession:
                 self.execution_contract is not None
                 and phase_name == "post_resume"
             ):
-                self._verify_pending_resume_progress(optimizer)
+                self._verify_pending_resume_progress(optimizer, scheduler)
         except ParameterPolicyTrainerRuntimeError as exc:
             raise ParameterPolicyTrainerRuntimeError(
                 f"Parameter Policy runtime contract failed at {phase_name}: {exc}"
