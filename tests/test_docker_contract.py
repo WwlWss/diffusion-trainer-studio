@@ -35,6 +35,7 @@ class DockerContractTests(unittest.TestCase):
         content = self._read(".dockerignore")
         self.assertIn(".git", content)
         self.assertIn("venv", content)
+        self.assertIn(".venv-diffsynth", content.splitlines())
         self.assertIn("logs/*", content)
         self.assertIn("output/*", content)
         self.assertIn("sd-models/*", content)

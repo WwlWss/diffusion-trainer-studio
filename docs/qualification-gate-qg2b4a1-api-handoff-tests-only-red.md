@@ -1,7 +1,7 @@
 # QG-2-B4-A1 — API -> Launcher one-invocation Intent Handoff: source contract and Tests-only RED
 
-**Frozen parent:** `279a14a2ad8769001fe44ee6e70579a9c18f524c` (B4-L2 scoped dual-OS GREEN).  
-**Branch/PR:** `feature/qualification-gate-qg1b3-qg2-admission-red` / Draft #69.  
+**Frozen parent:** `279a14a2ad8769001fe44ee6e70579a9c18f524c` (B4-L2 scoped dual-OS GREEN).\
+**Branch/PR:** `feature/qualification-gate-qg1b3-qg2-admission-red` / Draft #69.\
 **Scope:** freeze and execute the *actual checked-in* `/run` handler's API -> Launcher handoff; no production changes, no GPU or Full-BF16 admission.
 
 ## 1. Verified source graph and sole missing seam
