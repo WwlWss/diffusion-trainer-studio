@@ -7,6 +7,7 @@ on:
       - "feature/qg6-sd35-stability"
       - "feature/qg7-sd35-reproducible"
       - "feature/qg8-sd35-long-run"
+      - "feature/moss-krea2-standard"
   pull_request:
     paths:
       - ".github/workflows/qg5-sd35-repair.yml"
@@ -19,6 +20,14 @@ on:
       - "tools/sd35_long_*.py"
       - "tools/review_sd35_long.py"
       - "docs/qg8-sd35-*"
+      - "mikazuki/diffsynth_*.py"
+      - "scripts/diffsynth_train.py"
+      - "tools/install_diffsynth.py"
+      - "requirements-diffsynth.txt"
+      - "tests/test_diffsynth_*.py"
+      - "tests/test_training_page_routing.py"
+      - "tests/test_multi_caption_backend_matrix.py"
+      - "docs/moss-krea2.md"
       - "tools/sd35_stability_*.py"
       - "tools/run_sd35_stability_matrix.py"
       - "tests/test_sd3*.py"
@@ -77,3 +86,37 @@ jobs:
         run: python -B -m unittest -v tests.qg8_long tests.qg8_quality
       - name: Check actual blockwise Nesterov values and reloaded state
         run: python -B -m tests.qg5_optimizer --device cpu
+      - name: Check experimental Standard training pages and real Host requests
+        run: |
+          python -m pip install "fastapi==0.95.1" "pydantic==1.10.27" "toml==0.10.2" "pandas==2.3.3" "opencv-python-headless==4.11.0.86"
+          python -B -m unittest -v tests.test_diffsynth_ui tests.test_diffsynth_data tests.test_diffsynth_standard tests.test_training_page_routing tests.test_multi_caption_backend_matrix tests.test_gpu_runtime_contract tests.test_training_schema_overrides
+
+  diffsynth-cpu:
+    name: MOSS-Image and Krea 2 tiny DiT training (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+      DIFFSYNTH_SKIP_DOWNLOAD: "True"
+      CUDA_VISIBLE_DEVICES: "-1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned optional worker in a separate job
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0" "torchvision==0.25.0"
+          python -m pip install -r requirements-diffsynth.txt
+          python -m pip check
+          python -I scripts/diffsynth_train.py --check
+      - name: Verify real reduced DiT updates, frozen encoders and checkpoint reload
+        run: python -B -m unittest -v tests.test_diffsynth_engine
