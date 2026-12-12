@@ -106,6 +106,10 @@ def check_worker(*, as_json: bool) -> int:
     if as_json:
         print(json.dumps(result, ensure_ascii=True))
     else:
+        # Isolated Python ignores PYTHONUTF8. Windows pipes may default to
+        # cp1252, which cannot encode the localized diagnostics.
+        if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8")
         print(result["message"])
         for issue in result["issues"]:
             print(issue)

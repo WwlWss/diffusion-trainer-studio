@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import metadata
+import io
 import json
 import os
 from pathlib import Path
@@ -127,6 +128,15 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             cuda.is_bf16_supported.assert_called_with(including_emulation=False)
         with patch.object(env.sys, "version_info", (3, 10, 13)):
             self.assertEqual(env.probe_worker()["status"], "incompatible")
+
+    def test_redirected_check_works_with_windows_legacy_encoding(self):
+        for status, code in (("no_cuda", 0), ("incompatible", 1)):
+            with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as output, \
+                    patch.object(env.sys, "stdout", output), \
+                    patch.object(env, "probe_worker", return_value=env._result(status)):
+                self.assertEqual(env.check_worker(as_json=False), code)
+                output.flush()
+                self.assertIn(env.MESSAGES[status], output.buffer.getvalue().decode("utf-8"))
 
     def test_refresh_cache_and_worker_change(self):
         with patch.object(env, "_cached", None), patch.object(env, "_inspect") as inspect, \
