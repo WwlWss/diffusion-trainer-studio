@@ -117,7 +117,7 @@ def worker_command(root, case, role, models):
     return args
 
 
-def expected_order(case, root):
+def expected_order(case, root, *, epochs=2):
     """Independently replay the two shuffles in each fixed-resolution epoch."""
     folder = root / "data" / case.dataset
     # train_util.glob_images sorts strings. WindowsPath sorts case-insensitively.
@@ -126,8 +126,8 @@ def expected_order(case, root):
     require(len(keys) == case.batches, "Invalid sample count")
     indices = list(range(len(keys)))
     digest = hashlib.sha256()
-    epochs = []
-    for epoch in range(3):
+    samples = []
+    for epoch in range(epochs + 1):
         rng = random.Random(case.seed + epoch if epoch else 0)
         rng.shuffle(indices)
         rng.shuffle(keys)
@@ -137,8 +137,8 @@ def expected_order(case, root):
                 row = json.dumps([0, i, str(keys[i]), caption], ensure_ascii=False, separators=(",", ":"))
                 digest.update((row + "\n").encode())
         else:
-            epochs.extend(dict(epoch=epoch, key=keys[i].name) for i in indices)
-    return digest.hexdigest(), epochs
+            samples.extend(dict(epoch=epoch, key=keys[i].name) for i in indices)
+    return digest.hexdigest(), samples
 
 
 def check_trace(trace, *, case, samples):
@@ -164,7 +164,7 @@ def check_trace(trace, *, case, samples):
             and sum(kernels.values()) == 37 * len(samples), "Unexpected MMDiT SDPA call count")
 
 
-def check_log(text, *, case, resumed, manifest):
+def check_log(text, *, case, resumed, manifest, epochs=2, completed_epochs=None):
     for token in ("model saved.", "enable full bf16 training.", "execution_trainable_dtype: bfloat16",
                   "unet dtype: torch.bfloat16", "device: cuda:", "trainable_parameters: 526 tensors / 7403520 elements",
                   "policy_hash: " + manifest["policy_hash"], "topology: " + manifest["runtime_topology_fingerprint"],
@@ -173,8 +173,11 @@ def check_log(text, *, case, resumed, manifest):
     require("Traceback (most recent call last)" not in text and "Could not load" not in text, "Trainer logged a failure")
     require(re.findall(r"\[DTS SD3 Full-BF16\] (\d+) CUDA BF16 parameter/gradient pairs", text) == ["526"],
             "Missing live CUDA BF16 gradient audit")
-    expected = ["2"] if resumed else ["1", "2"]
-    require(re.findall(r"^epoch (\d+)/2\s*$", text, flags=re.MULTILINE) == expected, "Wrong epochs")
+    if completed_epochs is None:
+        completed_epochs = int(resumed)
+    require(0 <= completed_epochs < epochs and bool(completed_epochs) == resumed, "Wrong resume boundary")
+    expected = [(str(i), str(epochs)) for i in range(completed_epochs + 1, epochs + 1)]
+    require(re.findall(r"^epoch (\d+)/(\d+)\s*$", text, flags=re.MULTILINE) == expected, "Wrong epochs")
     losses = [float(x) for x in re.findall(r"avr_loss=([^\],\s]+)", text)]
     require(losses and all(math.isfinite(x) and x >= 0 for x in losses), "Invalid observed training loss")
     if case.multi:

@@ -1,4 +1,4 @@
-"""Read-only CPU audit for the two-epoch SD3.5 Medium Component stability runs."""
+"""Read-only CPU audit for the SD3.5 Medium Component stability runs."""
 from __future__ import annotations
 
 import hashlib
@@ -205,7 +205,7 @@ def _rng(folder, seed):
     )
 
 
-def _model(folder, manifest, order, step, epoch, output_name, final):
+def _model(folder, manifest, order, step, epoch, output_name, final, *, epochs=2):
     from safetensors import safe_open
     import torch
 
@@ -237,7 +237,7 @@ def _model(folder, manifest, order, step, epoch, output_name, final):
     batches, accumulation = order["batches"], order["accumulation"]
     expected = dict(output_name=output_name, optimizer="DTSParameterPolicy", base_model_version="5-medium",
                     mixed_precision="bf16", network_dim=4, network_alpha=4.0, network_module="networks.lora_sd3",
-                    seed=order["seed"], steps=step, epoch=epoch if final else epoch - 1, num_epochs=2,
+                    seed=order["seed"], steps=step, epoch=epoch if final else epoch - 1, num_epochs=epochs,
                     resolution="(512, 512)", max_train_steps=manifest["scheduler_identity"]["max_train_steps"],
                     max_grad_norm=1.0, num_train_images=batches, num_batches_per_epoch=batches, batch_size_per_device=1,
                     gradient_accumulation_steps=accumulation, total_batch_size=accumulation, lr_scheduler="constant",
@@ -272,25 +272,33 @@ def expected_forward(reproducible: bool) -> dict:
 
 
 def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches: int, seed: int,
-                  policy_hash: str, parent_id: str | None, reproducible: bool = False) -> dict:
+                  policy_hash: str, parent_id: str | None, reproducible: bool = False,
+                  long_run: bool = False) -> dict:
     """Validate a single step or final state. Callers bind source, order and IDs across runs."""
     _require(profile in ("R1", "R2"), "profile")
     accumulation = 1 if profile == "R1" else 2
     check_accumulation(batches, accumulation)
-    _require(batches in ((1,) if profile == "R1" else (2, 4)), "batch count")
+    if long_run:
+        _require(batches == 4 and reproducible is True and seed == 123456, "long-run scope")
+        _require(type(step) is int and step in (32, 64, 96, 128), "long-run step")
+        epochs = 128 // (batches // accumulation)
+    else:
+        _require(batches in ((1,) if profile == "R1" else (2, 4)), "batch count")
+        epochs = 2
     _require(type(seed) is int and 0 <= seed < 2**32, "seed")
-    _require(type(epoch) is int and epoch in (1, 2), "epoch")
+    _require(type(epoch) is int and 1 <= epoch <= epochs, "epoch")
     _equal(step, epoch * batches // accumulation, "optimizer step")
-    _require(parent_id is None or (epoch == 2 and re.fullmatch("[a-f0-9]{32}", parent_id)), "resume parent")
+    can_resume = step > 64 if long_run else epoch == 2
+    _require(parent_id is None or (can_resume and re.fullmatch("[a-f0-9]{32}", parent_id)), "resume parent")
     name = "sd35-" + profile.lower()
     final = folder.name == name + "-state"
-    _require((final and epoch == 2) or folder.name == f"{name}-step{step:08}-state", "checkpoint name")
+    _require((final and epoch == epochs) or folder.name == f"{name}-step{step:08}-state", "checkpoint name")
     files = {"dts_parameter_policy_manifest.json", "dts_parameter_policy_progress.json", "dts_sd3_data_order.json",
              "dts_sd3_forward_semantics.json", "dts_sd3_resume_progress.json", "model.safetensors", "optimizer.bin",
              "random_states_0.pkl", "scheduler.bin", "train_state.json"}
     _require(not folder.is_symlink() and {p.name for p in folder.iterdir()} == files and
              all((folder / f).is_file() and not (folder / f).is_symlink() for f in files), "state files")
-    reference, routes = _reference(profile, 2 * batches // accumulation, reproducible=reproducible)
+    reference, routes = _reference(profile, epochs * batches // accumulation, reproducible=reproducible)
     manifest = _read(folder / "dts_parameter_policy_manifest.json")
     _equal(policy_hash, reference["policy_hash"], "reference policy hash")
     _equal(manifest, reference, "policy manifest, BF16 identity or topology")
@@ -319,7 +327,7 @@ def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches:
     _equal(progress, expected, "policy progress / parent")
     _physical_state(folder, manifest, routes, step)
     rng = _rng(folder, seed)
-    model = _model(folder, manifest, order, step, epoch, name, final)
+    model = _model(folder, manifest, order, step, epoch, name, final, epochs=epochs)
     return dict(**model, rng=rng, checkpoint_id=cid, resume_source_checkpoint_id=parent_id, step=step, epoch=epoch,
                 order=order, manifest=manifest, optimizer_parameters={k: len(v) for k, v in routes.items()},
                 backend_qualification_eligible=False, production_qualification_mutated=False)

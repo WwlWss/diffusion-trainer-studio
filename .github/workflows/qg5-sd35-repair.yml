@@ -6,6 +6,7 @@ on:
       - "feature/qg5-sd35-repair"
       - "feature/qg6-sd35-stability"
       - "feature/qg7-sd35-reproducible"
+      - "feature/qg8-sd35-long-run"
   pull_request:
     paths:
       - ".github/workflows/qg5-sd35-repair.yml"
@@ -14,6 +15,10 @@ on:
       - "tools/qualify_sd35_reproducible.py"
       - "tools/run_sd35_reproducible_baselines.py"
       - "tests/qg7_*.py"
+      - "tests/qg8_*.py"
+      - "tools/sd35_long_*.py"
+      - "tools/review_sd35_long.py"
+      - "docs/qg8-sd35-*"
       - "tools/sd35_stability_*.py"
       - "tools/run_sd35_stability_matrix.py"
       - "tests/test_sd3*.py"
@@ -57,7 +62,7 @@ jobs:
           git rev-parse HEAD
           git rev-parse HEAD^{tree}
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.7.0"
-          python -m pip install "accelerate==1.6.0" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "bitsandbytes==0.46.0"
+          python -m pip install "accelerate==1.6.0" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "Pillow==10.4.0" "bitsandbytes==0.46.0"
           python -m pip check
       - name: Check production entry points, SD3 admission and resume
         run: python -B -m unittest -v tests.qg5_entries tests.qg5_sd35 tests.test_sd3_resume_cursor tests.test_sd3_ui_resume tests.test_sd3_full_bf16_scope tests.test_parameter_policy_qg3_sd35
@@ -68,5 +73,7 @@ jobs:
           node-version: "20"
       - name: Check QG-7 SD3.5 reproducible training and qualification
         run: python -B -m unittest -v tests.qg7_kernel tests.qg7_resume tests.qg7_ui tests.qg7_qualification
+      - name: Check QG-8 SD3.5 long-run evidence and quality review
+        run: python -B -m unittest -v tests.qg8_long tests.qg8_quality
       - name: Check actual blockwise Nesterov values and reloaded state
         run: python -B -m tests.qg5_optimizer --device cpu
