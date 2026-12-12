@@ -83,7 +83,10 @@ def _loss(pipe, data: dict, checkpointing: bool):
                 pipe.device = target
             for name in unit.output_params:
                 positive[name] = positive[name].to(target)
-    with torch.autocast(torch.device(pipe.device).type, dtype=torch.bfloat16):
+    # Production is CUDA BF16. The CPU-only reference fixture uses FP32 and
+    # must not implicitly dispatch BF16 kernels on heterogeneous CI hosts.
+    device_type = torch.device(pipe.device).type
+    with torch.autocast(device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
         return FlowMatchSFTLoss(pipe, **shared, **positive)
 
 

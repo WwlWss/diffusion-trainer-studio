@@ -119,4 +119,4 @@ jobs:
           python -m pip check
           python -I scripts/diffsynth_train.py --check
       - name: Verify real reduced DiT updates, frozen encoders and checkpoint reload
-        run: python -B -m unittest -v tests.test_diffsynth_engine
+        run: python -B -u -X faulthandler -m unittest -v tests.test_diffsynth_engine

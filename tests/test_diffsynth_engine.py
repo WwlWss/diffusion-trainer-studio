@@ -132,7 +132,12 @@ class DiffSynthEngineTests(unittest.TestCase):
             suffix = ".lora_B.default.weight" if lora else ".weight"
             tracked = pipe.dit.get_parameter(projection + suffix)
             snapshots = []
-            hook = pipe.dit.register_forward_pre_hook(lambda *_: snapshots.append(tracked.detach().clone()))
+
+            def record_step(*_):
+                self.assertEqual(torch.is_autocast_enabled(device.type), device.type == "cuda")
+                snapshots.append(tracked.detach().clone())
+
+            hook = pipe.dit.register_forward_pre_hook(record_step)
             try:
                 run_epochs(pipe, config, dataset, Path(directory))
             finally:
