@@ -63,6 +63,17 @@ _REFERENCE_SD3_SCALARS = (
     ("clip_g_dropout_rate", 0),
     ("t5_dropout_rate", 0),
     ("training_shift", 1),
+    ("max_grad_norm", 1),
+    ("lr_warmup_steps", 0),
+    ("lr_decay_steps", 0),
+    ("lr_scheduler_num_cycles", 1),
+    ("lr_scheduler_power", 1),
+    ("validation_split", 0.0),
+    ("caption_dropout_rate", 0),
+    ("caption_dropout_every_n_epochs", 0),
+    ("caption_tag_dropout_rate", 0),
+    ("token_warmup_step", 0),
+    ("prior_loss_weight", 1),
     ("t5xxl_max_token_length", 256),
 )
 _REFERENCE_LEARNING_RATE = 0.0001
@@ -96,6 +107,16 @@ _UNQUALIFIED_SWITCHES = (
     "apply_lg_attn_mask",
     "apply_t5_attn_mask",
     "masked_loss",
+    # A dataset alpha channel also enables apply_masked_loss independently.
+    "alpha_mask",
+    "flip_aug",
+    "color_aug",
+    "random_crop",
+    "shuffle_caption",
+    "dim_from_weights",
+    "skip_until_initial_step",
+    "scale_v_pred_loss_like_noise_pred",
+    "debiased_estimation_loss",
     "resume_from_huggingface",
 )
 
@@ -230,6 +251,13 @@ def sd3_full_bf16_asset_blockers(config: Mapping[str, Any]) -> list[str]:
     """Read-only physical model/header check; never call from Preview/Export."""
     if not isinstance(config, Mapping):
         return ["SD3 Full-BF16 asset checks require an effective-config mapping."]
+    if config.get("resume"):
+        from mikazuki.sd3_full_bf16_order import resolve_order_seed
+        try:
+            resolve_order_seed(config.get("seed"), config["resume"],
+                               reproducible=config.get("sd3_reproducible", False))
+        except (ValueError, TypeError) as exc:
+            return [f"SD3 Full-BF16 resume order check failed: {exc}"]
     raw = config.get("pretrained_model_name_or_path")
     if not isinstance(raw, (str, Path)) or not str(raw).strip():
         return ["SD3 Full-BF16 requires an explicit local SD3.5 Medium safetensors model path."]
@@ -279,6 +307,23 @@ def sd3_full_bf16_asset_blockers(config: Mapping[str, Any]) -> list[str]:
     return []
 
 
+def sd3_reproducible_blockers(
+    config: Mapping[str, Any], *, train_type: str, component: bool,
+) -> tuple[str, ...]:
+    """Pure mode eligibility. R1/R2 policy and asset validation remain mandatory."""
+    enabled = config.get("sd3_reproducible", False)
+    if type(enabled) is not bool:
+        return ("sd3_reproducible must be a boolean.",)
+    if not enabled:
+        return ()
+    if train_type != "sd3-lora" or component is not True or config.get("full_bf16") is not True:
+        return ("sd3_reproducible requires SD3.5 Medium Component Full-BF16.",)
+    for flag in ("xformers", "mem_eff_attn"):
+        if config.get(flag, False) is not False:
+            return (f"sd3_reproducible cannot be combined with {flag}.",)
+    return ()
+
+
 def sd3_full_bf16_config_blockers(
     canonical_policy: Mapping[str, Any],
     effective_config: Mapping[str, Any],
@@ -286,6 +331,10 @@ def sd3_full_bf16_config_blockers(
     """Pure R1/R2 candidate scope validation (no filesystem or Torch imports)."""
     if not isinstance(canonical_policy, Mapping) or not isinstance(effective_config, Mapping):
         return ["SD3 Full-BF16 needs canonical policy and effective-config mappings."]
+
+    blockers = sd3_reproducible_blockers(effective_config, train_type="sd3-lora", component=True)
+    if blockers:
+        return list(blockers)
 
     # Type compatibility is an independent safety condition. A quoted TOML
     # "false" is True to the legacy Trainer, so no such string may be treated
@@ -334,17 +383,48 @@ def sd3_full_bf16_config_blockers(
     for flag in (
         "network_args", "network_weights", "base_weights", "optimizer_args",
         *_UNQUALIFIED_DATA_SOURCES, *_UNQUALIFIED_SD3_MODEL_OVERRIDES,
-        "min_timestep", "max_timestep",
+        "min_timestep", "max_timestep", "initial_epoch", "initial_step",
+        # get_scheduler_fix gives a custom type priority over lr_scheduler.
+        "lr_scheduler_type", "lr_scheduler_args", "lr_scheduler_timescale",
+        "lr_scheduler_min_lr_ratio", "min_snr_gamma", "v_pred_like_loss",
+        "scale_weight_norms", "face_crop_aug_range", "custom_attributes", "batch_size",
     ):
-        if not _is_unset(effective_config.get(flag)):
-            problems.append(f"SD3 Full-BF16 does not qualify nonempty {flag}.")
+        value = effective_config.get(flag)
+        # Most argparse options test "is not None" at runtime. An empty
+        # string or list still selects that path, even when falsey.
+        if value is None or (flag == "lr_scheduler_type" and value == ""):
+            continue
+        if flag in {"network_args", "optimizer_args", "lr_scheduler_args"} and value in ([], ()):
+            continue
+        problems.append(f"SD3 Full-BF16 does not qualify {flag}.")
+    if effective_config.get("resume") and effective_config.get("max_train_epochs") is not None:
+        problems.append("SD3 Full-BF16 resume requires an absolute step target.")
+    seed = effective_config.get("seed")
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+        problems.append("SD3 Full-BF16 requires a 32-bit unsigned integer seed.")
+    # The TOML loader sets namespace attributes directly; unlike CLI input
+    # quoted numerals stay strings. Never admit them via Decimal coercion.
     for flag, expected in _REFERENCE_SD3_SCALARS:
         value = effective_config.get(flag, expected)
         if value is None and flag in _OPTIONAL_ZERO_SCALARS:
             # A local comparison value only; never rewrite effective_config.
             value = 0
-        if not _is_exact_number(value, expected):
+        if (type(value) not in (int, float) or value != expected
+                or (flag == "validation_split" and type(value) is not float)
+                or (flag in {"blocks_to_swap", "fused_optimizer_groups", "t5xxl_max_token_length",
+                             "caption_dropout_every_n_epochs", "lr_scheduler_num_cycles"}
+                    and type(value) is not int)):
             problems.append(f"SD3 Full-BF16 requires {flag}={expected}.")
+
+    # Resume rebuilds the in-memory caches. VAE encoding draws noise per
+    # batch, so changing the cache batch size can change latents at a fixed
+    # seed. The text encoder's None default inherits train_batch_size=1.
+    for field in ("vae_batch_size", "text_encoder_batch_size"):
+        value = effective_config.get(field, 1)
+        if field == "text_encoder_batch_size" and value is None:
+            continue
+        if type(value) is not int or value != 1:
+            problems.append(f"SD3 Full-BF16 {case} requires {field}=1.")
 
     for field, expected in (
         ("network_dim", 4),
@@ -353,7 +433,9 @@ def sd3_full_bf16_config_blockers(
         ("gradient_accumulation_steps", _SD3_FULL_BF16_CASE_ACCUMULATION[case]),
         ("max_data_loader_n_workers", 0),
     ):
-        if not _is_exact_number(effective_config.get(field), expected):
+        value = effective_config.get(field)
+        valid_types = (int, float) if field == "network_alpha" else (int,)
+        if type(value) not in valid_types or value != expected:
             problems.append(f"SD3 Full-BF16 {case} requires {field}={expected}.")
     if not _is_reference_resolution(effective_config.get("resolution")):
         problems.append("SD3 Full-BF16 requires fixed resolution=512x512.")
@@ -389,6 +471,7 @@ def sd3_full_bf16_scope_blockers(
 __all__ = [
     "SD3_FULL_BF16_TRAINED_COMPONENTS",
     "SD3_FULL_BF16_FROZEN_COMPONENTS",
+    "sd3_reproducible_blockers",
     "sd3_full_bf16_config_blockers",
     "sd3_full_bf16_asset_blockers",
     "sd3_full_bf16_scope_blockers",

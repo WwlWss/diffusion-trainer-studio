@@ -1,0 +1,15 @@
+# Dedicated CPython 3.11 environment only. Install the CUDA or CPU torch pair first.
+torch==2.10.0
+torchvision==0.25.0
+transformers==5.17.0
+huggingface-hub==1.12.1
+tokenizers==0.23.3
+safetensors==0.8.0
+peft==0.19.1
+accelerate==1.15.0
+einops==0.8.1
+numpy==1.26.4
+pandas==2.3.3
+modelscope==1.37.1
+entropack==0.1.9
+diffsynth @ https://github.com/modelscope/DiffSynth-Studio/archive/7d490db324a7da7a4d166bdb03fa50d3e4abf7a6.zip

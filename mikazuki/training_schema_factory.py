@@ -25,6 +25,53 @@ import json
 from typing import Any
 
 
+def diffsynth_schema(train_type: str) -> str:
+    """Emit just the controls consumed by the fixed image training entry point."""
+    model, _, mode = train_type.rpartition("-")
+    if model not in {"moss-image", "krea2"} or mode not in {"lora", "finetune"}:
+        raise ValueError(f"Unsupported DiffSynth training page: {train_type}")
+    if model == "moss-image":
+        dit = "MOSS-Image Base 或 SFT 的 transformer 目录"
+        encoder = "MOSS-Image 的 text_encoder 目录（Qwen3.5）"
+        tokenizer = "MOSS-Image 的 tokenizer 目录"
+        vae = "MOSS-Image 的 FLUX.2 VAE"
+    else:
+        dit = "Krea 2 RAW 的 raw.safetensors"
+        encoder = "Qwen3-VL-4B-Instruct 权重目录"
+        tokenizer = "Qwen3-VL-4B-Instruct 分词器目录"
+        vae = "Qwen-Image 的 VAE"
+
+    rank = ""
+    if mode == "lora":
+        rank = 'network_dim: Schema.number().min(1).max(512).step(1).default(32).description("LoRA 秩（rank）"),'
+    rate = "0.0001" if mode == "lora" else "0.00001"
+    cpu_text = "true" if train_type == "moss-image-lora" else "false"
+    return f"""Schema.intersect([
+    Schema.object({{
+        pretrained_model_name_or_path: Schema.string().role("filepicker", {{ type: "model-file" }}).description("DiT 底模，填写 {dit}"),
+        text_encoder: Schema.string().role("filepicker", {{ type: "model-file" }}).description("文本编码器，填写 {encoder}"),
+        tokenizer_path: Schema.string().role("filepicker", {{ type: "folder", internal: "tokenizer-dir" }}).description("{tokenizer}，须含 tokenizer.json"),
+        vae: Schema.string().role("filepicker", {{ type: "model-file" }}).description("{vae} 权重文件（.safetensors）"),
+    }}).description("本地模型（DiT 和文本编码器可选 .safetensors 单文件、任一分片或填入分片目录）"),
+    Schema.object({{
+        train_data_dir: Schema.string().role("filepicker", {{ type: "folder", internal: "train-dir" }}).description("训练图片目录，每张图片需配同名 UTF-8 .txt 标注。一级子目录如 3_cat 会重复训练 3 次"),
+        resolution: Schema.number().min(256).max(2048).step(32).default(512).description("正方形训练边长（像素），须为 32 的倍数"),
+    }}).description("训练数据"),
+    Schema.object({{
+        max_train_epochs: Schema.number().min(1).max(10000).step(1).default(1).description("训练轮数"),
+        learning_rate: Schema.number().min(Number.MIN_VALUE).max(1).default({rate}).description("学习率，须大于 0"),
+        {rank}
+        text_encoder_cpu: Schema.boolean().default({cpu_text}).description("在 CPU 运行冻结的文本编码器以节省显存，训练速度会降低"),
+        gradient_accumulation_steps: Schema.number().min(1).max(1024).step(1).default(1).description("梯度累积步数"),
+        gradient_checkpointing: Schema.boolean().default(true).description("启用梯度检查点以节省显存"),
+    }}).description("训练设置"),
+    Schema.object({{
+        output_dir: Schema.string().role("filepicker", {{ type: "folder", internal: "output-dir" }}).default("./output").description("输出目录"),
+        output_name: Schema.string().default("{train_type}").description("新建训练子目录，请填写未使用过的名称"),
+    }}).description("保存设置"),
+])"""
+
+
 def _runtime_specialized_schema(
     template: str,
     fixed: dict[str, Any],

@@ -9,13 +9,52 @@ from pathlib import Path
 
 from mikazuki.multi_caption_config import rehydrate_multi_caption_policy
 from mikazuki.parameter_policy import validate_parameter_policy
+from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
 from mikazuki.training_gui_args import (
     PRODIGY_TYPES,
     _arg_key,
     _as_bool,
     _items,
     _network_arg_items,
+    parse_ui_custom_params,
 )
+
+
+def checked_sd3_overrides(config: dict, custom: dict, *, component: bool) -> dict:
+    """Keep UI controls unambiguous before applying the final TOML overlay."""
+    nested = config.get("__ui_custom_overrides", {})
+    if not isinstance(nested, dict):
+        raise ValueError("__ui_custom_overrides must be a mapping.")
+    for overlay in (custom, nested):
+        if "ui_custom_params" in overlay or "__ui_custom_overrides" in overlay:
+            raise ValueError("Trainer TOML cannot recursively override UI parameters or sd3_reproducible.")
+    for source in (config, custom, nested):
+        if "experimental_full_bf16_ack" in source:
+            raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
+        if type(source.get("sd3_reproducible", False)) is not bool:
+            raise ValueError("sd3_reproducible must be a boolean.")
+        # The Trainer flattens TOML tables into its argparse namespace.
+        # Even Standard jobs must not acquire a sidecar or Host-only
+        # controls this way, including before launch-time staging.
+        for section in source.values():
+            if isinstance(section, dict):
+                if "experimental_full_bf16_ack" in section:
+                    raise ValueError("experimental_full_bf16_ack is a per-run confirmation, forbidden in TOML.")
+                if "sd3_reproducible" in section:
+                    raise ValueError("sd3_reproducible must be a top-level boolean.")
+                if not component:
+                    for field in ("parameter_policy_config", "multi_caption_config", "admission", "admission_intent"):
+                        if field in section:
+                            raise ValueError(f"{field} is Host-owned and cannot appear in a Trainer TOML table.")
+    return custom or nested
+
+
+def check_component_trainer_tables(config: dict) -> None:
+    """Only inspect Trainer fields, after removing the GUI editor dictionaries."""
+    for key, value in config.items():
+        if isinstance(value, dict):
+            mode = "sd3_reproducible" if config.get("sd3_reproducible") is True else "Component"
+            raise ValueError(f"{mode} requires flat Trainer TOML, found table [{key}].")
 
 
 def _extract_arg(args: list[str], key: str) -> tuple[object | None, list[str]]:
@@ -101,10 +140,31 @@ def rehydrate_trainer_config(
     it became trainer LR=1) cannot be recovered, but re-preparing the returned
     state yields an equivalent trainer configuration.
     """
-    config = deepcopy(effective_config)
+    from mikazuki.diffsynth_standard import TRAIN_TYPES, standard_config
 
+    if page_train_type in TRAIN_TYPES:
+        if sidecars:
+            raise ValueError("标准 DiffSynth 配置不包含附加文件。")
+        config = standard_config(effective_config, page_train_type)
+        config.pop("model_train_type")
+        return config
+    if effective_config.get("model_train_type") in TRAIN_TYPES:
+        raise ValueError("请在匹配的 MOSS-Image 或 Krea 2 页面导入。")
+    config = deepcopy(effective_config)
+    overrides = checked_sd3_overrides(
+        config, parse_ui_custom_params(config.get("ui_custom_params")),
+        component=bool(config.get("parameter_policy_config")),
+    )
+    if "sd3_reproducible" in overrides:
+        raise ValueError("Imported Trainer TOML must specify sd3_reproducible at the top level.")
     parameter_policy_path = config.pop("parameter_policy_config", None)
+    blockers = sd3_reproducible_blockers(
+        {**config, **overrides}, train_type=page_train_type, component=bool(parameter_policy_path),
+    )
+    if blockers:
+        raise ValueError(blockers[0])
     if parameter_policy_path:
+        check_component_trainer_tables({**config, **overrides})
         path_key = str(parameter_policy_path)
         sidecar_content = (sidecars or {}).get(path_key)
         if sidecar_content is None:
@@ -174,6 +234,22 @@ def rehydrate_trainer_config(
 
     args = _network_arg_items(config.pop("network_args", None))
     if page_train_type == "sd3-lora":
+        # The trainer emits numbers but the shared GUI uses string inputs
+        # for decimal and scientific notation. Leave non-numeric types alone.
+        for field in ("learning_rate", "unet_lr", "text_encoder_lr"):
+            if type(config.get(field)) in (int, float):
+                config[field] = str(config[field])
+        # For an imported Full-BF16 run, absent store_true flags mean no
+        # optional features. The GUI's new-job defaults would enable them.
+        if config.get("full_bf16") is True:
+            if parameter_policy_path:
+                config.setdefault("sd3_reproducible", False)
+            for field in (
+                "cache_latents_to_disk", "cache_text_encoder_outputs_to_disk",
+                "fp8_base", "gradient_checkpointing", "enable_bucket",
+            ):
+                config.setdefault(field, False)
+            config.setdefault("save_precision", "bf16")
         # Existing/legacy trainer TOML contains one or both raw duration flags.
         # Rehydrate a single semantic UI target. Historical sd-scripts gives
         # max_train_epochs priority when both flags were provided.

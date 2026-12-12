@@ -144,7 +144,7 @@ def validate_sd3_resume_progress(
         gradient_accumulation_steps=gradient_accumulation_steps,
         num_processes=num_processes,
     )
-    if saved != expected:
+    if saved != expected or any(type(saved[k]) is not type(v) for k, v in expected.items()):
         raise SD3ResumeCursorError(
             "SD3 resume progress conflicts with saved train_state or "
             "current DataLoader/accumulation/process geometry."
@@ -164,6 +164,8 @@ def validate_sd3_resume_progress(
             "SD3 mid-epoch resume is not qualified; rejecting state "
             "before optimizer restoration."
         )
+    if expected["current_epoch"] != expected["completed_optimizer_steps"] // steps_per_epoch:
+        raise SD3ResumeCursorError("SD3 checkpoint epoch/step mismatch before optimizer restoration.")
     return saved
 
 

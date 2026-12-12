@@ -4033,6 +4033,13 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
     config_path = args.config_file + ".toml" if not args.config_file.endswith(".toml") else args.config_file
 
     if args.output_config:
+        # Consent is valid only for one training invocation. Never silently
+        # discard a positive/invalid acknowledgement while exporting TOML.
+        if getattr(args, "experimental_full_bf16_ack", False) is not False:
+            raise ValueError(
+                "Direct Trainer acknowledgement is per-invocation and "
+                "cannot be combined with --output_config."
+            )
         # check if config file exists
         if os.path.exists(config_path):
             logger.error(f"Config file already exists. Aborting... / 出力先の設定ファイルが既に存在します: {config_path}")
@@ -4042,7 +4049,7 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
         args_dict = vars(args)
 
         # remove unnecessary keys
-        for key in ["config_file", "output_config", "wandb_api_key"]:
+        for key in ["config_file", "output_config", "wandb_api_key", "experimental_full_bf16_ack"]:
             if key in args_dict:
                 del args_dict[key]
 
@@ -4074,6 +4081,12 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
     with open(config_path, "r", encoding="utf-8") as f:
         config_dict = toml.load(f)
 
+    # TOML may otherwise inject unsupported options directly into argparse.Namespace.
+    if config_dict.get("sd3_reproducible", False) is not False or any(
+        isinstance(section, dict) and "sd3_reproducible" in section for section in config_dict.values()
+    ):
+        raise ValueError("This trainer does not support sd3_reproducible.")
+
     # combine all sections into one
     ignore_nesting_dict = {}
     for section_name, section_dict in config_dict.items():
@@ -4085,6 +4098,14 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
         # if value is dict, save all key and value into one dict
         for key, value in section_dict.items():
             ignore_nesting_dict[key] = value
+
+    # Direct Trainer acknowledgement is a one-invocation CLI control.  TOML
+    # must never be able to seed the argparse Namespace with this field.
+    if "experimental_full_bf16_ack" in ignore_nesting_dict:
+        raise ValueError(
+            "experimental_full_bf16_ack is a per-invocation CLI control "
+            "and cannot be supplied by TOML configuration."
+        )
 
     config_args = argparse.Namespace(**ignore_nesting_dict)
     args = parser.parse_args(namespace=config_args)

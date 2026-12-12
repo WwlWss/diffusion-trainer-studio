@@ -1,0 +1,122 @@
+name: DTS QG-5 Component and SD3.5 regressions (CPU)
+
+on:
+  push:
+    branches:
+      - "feature/qg5-sd35-repair"
+      - "feature/qg6-sd35-stability"
+      - "feature/qg7-sd35-reproducible"
+      - "feature/qg8-sd35-long-run"
+      - "feature/moss-krea2-standard"
+  pull_request:
+    paths:
+      - ".github/workflows/qg5-sd35-repair.yml"
+      - "tests/qg5_*.py"
+      - "tests/qg6_*.py"
+      - "tools/qualify_sd35_reproducible.py"
+      - "tools/run_sd35_reproducible_baselines.py"
+      - "tests/qg7_*.py"
+      - "tests/qg8_*.py"
+      - "tools/sd35_long_*.py"
+      - "tools/review_sd35_long.py"
+      - "docs/qg8-sd35-*"
+      - "mikazuki/diffsynth_*.py"
+      - "scripts/diffsynth_train.py"
+      - "tools/install_diffsynth.py"
+      - "requirements-diffsynth.txt"
+      - "tests/test_diffsynth_*.py"
+      - "tests/test_training_page_routing.py"
+      - "tests/test_multi_caption_backend_matrix.py"
+      - "docs/moss-krea2.md"
+      - "tools/sd35_stability_*.py"
+      - "tools/run_sd35_stability_matrix.py"
+      - "tests/test_sd3*.py"
+      - "tests/test_parameter_policy*.py"
+      - "mikazuki/**"
+      - "scripts/dev/**"
+      - "scripts/stable/**"
+      - "sd-scripts"
+      - "tools/apply_anima_parameter_policy_runtime_patch.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  component-cpu:
+    name: QG-5 CPU regression (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned CPU runtime
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.7.0"
+          python -m pip install "accelerate==1.6.0" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "Pillow==10.4.0" "bitsandbytes==0.46.0"
+          python -m pip check
+      - name: Check production entry points, SD3 admission and resume
+        run: python -B -m unittest -v tests.qg5_entries tests.qg5_sd35 tests.test_sd3_resume_cursor tests.test_sd3_ui_resume tests.test_sd3_full_bf16_scope tests.test_parameter_policy_qg3_sd35
+      - name: Check QG-6 stability plan, physical states, comparisons and SDPA trace
+        run: python -B -m unittest -v tests.qg6_plan tests.qg6_state tests.qg6_metrics tests.qg6_worker
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Check QG-7 SD3.5 reproducible training and qualification
+        run: python -B -m unittest -v tests.qg7_kernel tests.qg7_resume tests.qg7_ui tests.qg7_qualification
+      - name: Check QG-8 SD3.5 long-run evidence and quality review
+        run: python -B -m unittest -v tests.qg8_long tests.qg8_quality
+      - name: Check actual blockwise Nesterov values and reloaded state
+        run: python -B -m tests.qg5_optimizer --device cpu
+      - name: Check experimental Standard training pages and real Host requests
+        run: |
+          python -m pip install "fastapi==0.95.1" "pydantic==1.10.27" "toml==0.10.2" "pandas==2.3.3" "opencv-python-headless==4.11.0.86" "httpx==0.24.1" "websockets==11.0.3"
+          python -B -m unittest -v tests.test_diffsynth_ui tests.test_diffsynth_data tests.test_diffsynth_standard tests.test_training_page_routing tests.test_multi_caption_backend_matrix tests.test_gpu_runtime_contract tests.test_training_schema_overrides
+
+  diffsynth-cpu:
+    name: MOSS-Image and Krea 2 tiny DiT training (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+      DIFFSYNTH_SKIP_DOWNLOAD: "True"
+      CUDA_VISIBLE_DEVICES: "-1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned optional worker in a separate job
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0" "torchvision==0.25.0"
+          python -m pip install -r requirements-diffsynth.txt
+          python -m pip check
+          python -I scripts/diffsynth_train.py --check
+      - name: Verify real reduced DiT updates, frozen encoders and checkpoint reload
+        run: python -B -u -X faulthandler -m unittest -v tests.test_diffsynth_engine

@@ -157,6 +157,15 @@ def normalize_sd3_training_duration(config: dict, warnings: list[str]) -> None:
         return
 
     saved = inspect_sd3_resume_checkpoint(resume)
+    # Preview and Export already inspect this local directory. Catch an incompatible
+    # attention mode here, before a user confirms or starts the next run.
+    from mikazuki.sd3_full_bf16_order import ORDER_FILE, resolve_order_seed
+
+    directory = Path(resume).expanduser()
+    if config.get("parameter_policy_config") and config.get("full_bf16") is True:
+        resolve_order_seed(config.get("seed"), directory, reproducible=config.get("sd3_reproducible", False))
+    elif (directory / ORDER_FILE).is_file():
+        raise ValueError("SD3 Resume: 该检查点需要原有的 Component Full-BF16 配置和 sd3_reproducible 模式。")
     current_accumulation = _positive_int(
         config.get("gradient_accumulation_steps", 1),
         "gradient_accumulation_steps",

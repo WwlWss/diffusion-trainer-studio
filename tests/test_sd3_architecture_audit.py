@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -675,17 +676,22 @@ class WorkflowCoverageTests(unittest.TestCase):
         workflow = (
             ROOT / ".github" / "workflows" / "anima-qwen3-review.yml"
         ).read_text(encoding="utf-8")
-        header = "on:\n  pull_request:\n    paths:\n"
-        self.assertIn(header, workflow)
-        paths_block = workflow.split(header, 1)[1].split("\njobs:", 1)[0]
-        for filename in (
-            "mikazuki/sd3_architecture_contract.py",
-            "mikazuki/sd3_component_audit.py",
-            "tools/audit_sd3_architecture.py",
-            "tests/test_sd3_architecture_audit.py",
-        ):
-            with self.subTest(filename=filename):
-                self.assertIn(f'      - "{filename}"', paths_block.splitlines())
+        # Check each trigger independently. A path listed under one event
+        # cannot satisfy the coverage requirement for the other.
+        triggers = workflow.split("\non:\n", 1)[1].split("\njobs:", 1)[0]
+        for event in ("push", "pull_request"):
+            with self.subTest(event=event):
+                section = re.search(rf"^  {event}:\n((?:^    .*\n)+)", triggers, re.MULTILINE)
+                self.assertIsNotNone(section)
+                paths = re.search(r"^    paths:\n((?:^      - .*\n)+)", section[1], re.MULTILINE)
+                self.assertIsNotNone(paths)
+                for filename in (
+                    "mikazuki/sd3_architecture_contract.py",
+                    "mikazuki/sd3_component_audit.py",
+                    "tools/audit_sd3_architecture.py",
+                    "tests/test_sd3_architecture_audit.py",
+                ):
+                    self.assertIn(f'      - "{filename}"', paths[1].splitlines())
         self.assertIn(
             "python -m unittest discover -s tests -p 'test_sd3_architecture_audit.py' -v",
             workflow,

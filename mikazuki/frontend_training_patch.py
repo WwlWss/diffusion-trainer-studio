@@ -44,12 +44,34 @@ def patch_training_layout_js(content: str) -> str:
         "schema hot reload",
     )
 
+    # Vue does not await async onBeforeMount hooks. Do not let a direct
+    # training-page visit bind an empty or stale schema before the fetch ends.
+    content = _replace_once(
+        content,
+        'const t=usePageData();return onBeforeMount(async()=>{loadSharedToWindow(),schemaManagerInstance.loadLocalSchema(),await ',
+        'const t=usePageData(),__schemasReady=ref(!1);return onBeforeMount(async()=>{loadSharedToWindow(),schemaManagerInstance.loadLocalSchema();try{await ',
+        "start schema initialization",
+    )
+    content = _replace_once(
+        content,
+        'await schemaManagerInstance.loadServerSchema())}),(r,n)=>',
+        'await schemaManagerInstance.loadServerSchema())}catch(error){ElMessage.error(error.message||String(error))}'
+        'finally{__schemasReady.value=schemaManagerInstance.schemas.length>0}}),(r,n)=>',
+        "finish schema initialization",
+    )
+    content = _replace_once(
+        content,
+        '(openBlock(),createBlock(MainPage,{key:unref(t).key}))',
+        '__schemasReady.value?(openBlock(),createBlock(MainPage,{key:unref(t).key})):createCommentVNode("",!0)',
+        "wait for schema before mounting the training page",
+    )
+
     # This is part of the bundle's existing const declaration chain. Mutable
     # preview state therefore lives inside refs instead of being reassigned.
     content = _replace_once(
         content,
         'C=ref([]),d=ref([]),w=["network_args_custom","optimizer_args_custom"]',
-        'C=ref([]),d=ref([]),__effectiveToml=ref("Loading..."),__previewTimer=ref(null),__previewGeneration=ref(0),__startPending=ref(!1),__runtimeReady=ref(!0),__runtimeBlockers=ref([]),__policyBootstrapPending=ref(!1),__policyModeGuard=ref(!1),__policyBootstrapGeneration=ref(0),w=["network_args_custom","optimizer_args_custom"]',
+        'C=ref([]),d=ref([]),__effectiveToml=ref("Loading..."),__previewTimer=ref(null),__previewGeneration=ref(0),__startPending=ref(!1),__experimentalFullBf16Ack=ref(!1),__admission=ref(null),__runtimeReady=ref(!0),__runtimeBlockers=ref([]),__policyBootstrapPending=ref(!1),__policyModeGuard=ref(!1),__policyBootstrapGeneration=ref(0),w=["network_args_custom","optimizer_args_custom"]',
         "effective preview state",
     )
 
@@ -57,7 +79,9 @@ def patch_training_layout_js(content: str) -> str:
     content = _replace_once(
         content,
         'T=()=>{let _=a.value;w.forEach(g=>{_&&_.hasOwnProperty(g)&&_[g]!=null&&(_[g]=_[g].map(N=>N||""))});let m=n.value(_);return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m}',
-        '__resolveGuiState=_=>{let R=clone(_);w.forEach(g=>{R&&R.hasOwnProperty(g)&&R[g]!=null&&(R[g]=R[g].map(N=>N||""))});let m=n.value(R);return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m},T=()=>__resolveGuiState(a.value)',
+        '__resolveGuiState=_=>{let R=clone(_);w.forEach(g=>{R&&R.hasOwnProperty(g)&&R[g]!=null&&(R[g]=R[g].map(N=>N||""))});let m=n.value(R);'
+        'if(_&&"sd3_reproducible" in _)m.sd3_reproducible=_.sd3_reproducible;'
+        'return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m},T=()=>__resolveGuiState(a.value)',
         "pure raw gui normalization",
     )
 
@@ -70,14 +94,14 @@ def patch_training_layout_js(content: str) -> str:
     content = _replace_once(
         content,
         'onBeforeUnmount(()=>{localStorage.setItem(`configs-${t}-autosave`,JSON.stringify(clone(a.value)))})',
-        'onBeforeUnmount(()=>{window.__dtsPolicyProfileHooks===__policyProfileHookOwner&&delete window.__dtsPolicyProfileHooks,localStorage.setItem(`configs-${t}-autosave`,JSON.stringify(clone(a.value)))})',
+        'onBeforeUnmount(()=>{__experimentalFullBf16Ack.value=!1,window.__dtsPolicyProfileHooks===__policyProfileHookOwner&&delete window.__dtsPolicyProfileHooks,localStorage.setItem(`configs-${t}-autosave`,JSON.stringify(clone(a.value)))})',
         "policy profile hook cleanup",
     )
 
     content = _replace_once(
         content,
         'const x=()=>{if(n.value==null)return"Loading...";let _=T(),m=parseParams(_,t),g=checkParams(m);return C.value=g.warnings,d.value=g.errors,stringify(m)},L=computed(()=>{try{return x()}catch(_){console.log(_)}}),I=()=>',
-        'const __trainingRequest=async(endpoint,raw)=>{let N=await post(endpoint,JSON.stringify({train_type:t,config:raw}),{"Content-Type":"application/json"});let D=await N.json();if(!N.ok||D.status!="success")throw new Error(D.message||"配置校验失败");return D},__requestEffective=async(raw=T(),endpoint="/api/training/preview")=>{if(n.value==null)return{toml:"Loading...",warnings:[]};let D=await __trainingRequest(endpoint,raw);return D.data||{}},__isComponentMode=()=>String(a.value&&a.value.optimization_mode||"standard").toLowerCase()=="component",__hasPolicyState=()=>{let P=a.value&&a.value.parameter_policy_profiles,Cc=a.value&&a.value.parameter_policy_components;return!!(P&&typeof P=="object"&&Object.keys(P).length&&Cc&&typeof Cc=="object"&&Object.keys(Cc).length)},__profileNames=()=>Object.keys(a.value&&a.value.parameter_policy_profiles||{}).filter(N=>String(N||"").trim()),__optimizerRequiresEligibility=T=>"+_ELIGIBILITY_OPTIMIZER_TYPES_JS+".includes(String(T||"").trim().toLowerCase()),__renamePolicyProfile=(O,N)=>{if(O===N)return!0;let P=a.value&&a.value.parameter_policy_profiles||{},F=String(N??"").trim();if(String(O||"").trim()&&!F){ElMessage.warning("Optimizer Profile 名称不能为空");return!1}let L=F.toLowerCase();if(L&&Object.keys(P).some(K=>K!==O&&String(K).trim().toLowerCase()===L)){ElMessage.warning("Optimizer Profile 名称已存在");return!1}let C=a.value&&a.value.parameter_policy_components||{};for(const R of Object.values(C)){if(!R||typeof R!="object")continue;R.optimizer_profile===O&&(R.optimizer_profile=N),R.fallback_optimizer_profile===O&&(R.fallback_optimizer_profile=N)}return!0},__canDeletePolicyProfile=N=>{let C=a.value&&a.value.parameter_policy_components||{},R=[];for(const[I,U]of Object.entries(C)){if(!U||typeof U!="object")continue;U.optimizer_profile===N&&R.push(I+": primary"),U.fallback_optimizer_profile===N&&R.push(I+": fallback")}return R.length?(ElMessage.warning("Profile "+N+" 仍被 "+R.length+" 个 Component 引用，请先修改引用。"),!1):!0},__policyProfileNameFromPrefix=P=>{let B="parameter_policy_profiles.",R=String(P||"");return R.startsWith(B)&&R.endsWith(".")?R.slice(B.length,-1):""},__onPolicyOptimizerTypeChanged=(P,O,N)=>{let K=__policyProfileNameFromPrefix(P);if(!K||O===N)return;let C=a.value&&a.value.parameter_policy_components||{},OM=__optimizerRequiresEligibility(O),NM=__optimizerRequiresEligibility(N);for(const R of Object.values(C)){if(!R||typeof R!="object")continue;OM&&!NM&&R.optimizer_profile===K&&(delete R.fallback_optimizer_profile,delete R.fallback_learning_rate),!OM&&NM&&R.fallback_optimizer_profile===K&&(delete R.fallback_optimizer_profile,delete R.fallback_learning_rate)}},__installPolicyProfileHooks=()=>{let H={rename:__renamePolicyProfile,canDelete:__canDeletePolicyProfile,optimizerTypeChanged:__onPolicyOptimizerTypeChanged,profileNames:__profileNames};return window.__dtsPolicyProfileHooks=H,H},__policyProfileHookOwner=__installPolicyProfileHooks(),__presetPolicyMode=_=>{let P=_&&_.parameter_policy_profiles,Cc=_&&_.parameter_policy_components,M=String(_&&_.optimization_mode||"standard").toLowerCase();if(M=="component")return P&&typeof P=="object"&&Object.keys(P).length&&Cc&&typeof Cc=="object"&&Object.keys(Cc).length?"component":"invalid-component";return"standard"},__isComponentPreset=_=>__presetPolicyMode(_)=="component",__policyBootstrapSnapshot=()=>{let R=clone(a.value||{});delete R.parameter_policy_profiles,delete R.parameter_policy_components,R.optimization_mode="standard";return __resolveGuiState(R)},__bootstrapPolicy=async()=>{if(__policyBootstrapPending.value||__policyModeGuard.value||!__isComponentMode()||__hasPolicyState())return;const G=++__policyBootstrapGeneration.value;clearTimeout(__previewTimer.value),++__previewGeneration.value,__policyBootstrapPending.value=!0,__runtimeReady.value=!1,__runtimeBlockers.value=[];try{let U=await __trainingRequest("/api/training/parameter-policy/bootstrap",__policyBootstrapSnapshot()),B=U.data&&U.data.gui_state;if(G!==__policyBootstrapGeneration.value||!__isComponentMode())return;if(!B||typeof B!="object"||!B.parameter_policy_profiles||!B.parameter_policy_components)throw new Error("Parameter Policy bootstrap 返回不完整 gui_state");__policyModeGuard.value=!0,Object.assign(a.value,{parameter_policy_profiles:clone(B.parameter_policy_profiles),parameter_policy_components:clone(B.parameter_policy_components)}),await nextTick()}catch(_){if(G!==__policyBootstrapGeneration.value||!__isComponentMode())return;__runtimeReady.value=!1,__runtimeBlockers.value=[_.message||String(_)],d.value=[_.message||String(_)]}finally{if(G===__policyBootstrapGeneration.value){__policyModeGuard.value=!1,__policyBootstrapPending.value=!1;if(__isComponentMode()&&__hasPolicyState())__refreshPreview()}}},__syncPolicyMode=async()=>{if(__policyModeGuard.value)return;if(!__isComponentMode()){++__policyBootstrapGeneration.value,__policyBootstrapPending.value=!1,__runtimeReady.value=!0,__runtimeBlockers.value=[],__refreshPreview();return}__runtimeReady.value=!1;if(__hasPolicyState()){++__policyBootstrapGeneration.value,__policyBootstrapPending.value=!1,__refreshPreview();return}await __bootstrapPolicy()},__refreshPreview=()=>{clearTimeout(__previewTimer.value);const __generation=++__previewGeneration.value;if(__isComponentMode())__runtimeReady.value=!1;if(__policyBootstrapPending.value)return;__previewTimer.value=setTimeout(async()=>{try{let R=await __requestEffective();if(__generation!==__previewGeneration.value)return;C.value=R.warnings||[],__effectiveToml.value=R.toml||"";if(__isComponentMode()){__runtimeReady.value=R.runtime_ready===!0,__runtimeBlockers.value=Array.isArray(R.runtime_blockers)?R.runtime_blockers:[],d.value=__runtimeReady.value?[]:(__runtimeBlockers.value.length?__runtimeBlockers.value:["Component runtime is not ready."])}else __runtimeReady.value=!0,__runtimeBlockers.value=[],d.value=[]}catch(_){if(__generation!==__previewGeneration.value)return;let M=_.message||String(_);if(__isComponentMode())__runtimeReady.value=!1,__runtimeBlockers.value=[M];d.value=[M],C.value=[],__effectiveToml.value="# 配置解析失败\\n# "+M}},300)},x=()=>__effectiveToml.value,L=computed(()=>x());watch(a,__refreshPreview,{deep:!0});watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);const I=()=>',
+        'const __trainingRequest=async(endpoint,raw,experimentalAck)=>{let body={train_type:t,config:raw};endpoint==="/api/run"&&experimentalAck===!0&&(body.experimental_full_bf16_ack=!0);let N=await post(endpoint,JSON.stringify(body),{"Content-Type":"application/json"});let D=await N.json();if(!N.ok||D.status!="success")throw new Error(D.message||"配置校验失败");return D},__requestEffective=async(raw=T(),endpoint="/api/training/preview")=>{if(n.value==null)return{toml:"Loading...",warnings:[]};let D=await __trainingRequest(endpoint,raw);return D.data||{}},__isComponentMode=()=>String(a.value&&a.value.optimization_mode||"standard").toLowerCase()=="component",__hasPolicyState=()=>{let P=a.value&&a.value.parameter_policy_profiles,Cc=a.value&&a.value.parameter_policy_components;return!!(P&&typeof P=="object"&&Object.keys(P).length&&Cc&&typeof Cc=="object"&&Object.keys(Cc).length)},__profileNames=()=>Object.keys(a.value&&a.value.parameter_policy_profiles||{}).filter(N=>String(N||"").trim()),__optimizerRequiresEligibility=T=>"+_ELIGIBILITY_OPTIMIZER_TYPES_JS+".includes(String(T||"").trim().toLowerCase()),__renamePolicyProfile=(O,N)=>{if(O===N)return!0;let P=a.value&&a.value.parameter_policy_profiles||{},F=String(N??"").trim();if(String(O||"").trim()&&!F){ElMessage.warning("Optimizer Profile 名称不能为空");return!1}let L=F.toLowerCase();if(L&&Object.keys(P).some(K=>K!==O&&String(K).trim().toLowerCase()===L)){ElMessage.warning("Optimizer Profile 名称已存在");return!1}let C=a.value&&a.value.parameter_policy_components||{};for(const R of Object.values(C)){if(!R||typeof R!="object")continue;R.optimizer_profile===O&&(R.optimizer_profile=N),R.fallback_optimizer_profile===O&&(R.fallback_optimizer_profile=N)}return!0},__canDeletePolicyProfile=N=>{let C=a.value&&a.value.parameter_policy_components||{},R=[];for(const[I,U]of Object.entries(C)){if(!U||typeof U!="object")continue;U.optimizer_profile===N&&R.push(I+": primary"),U.fallback_optimizer_profile===N&&R.push(I+": fallback")}return R.length?(ElMessage.warning("Profile "+N+" 仍被 "+R.length+" 个 Component 引用，请先修改引用。"),!1):!0},__policyProfileNameFromPrefix=P=>{let B="parameter_policy_profiles.",R=String(P||"");return R.startsWith(B)&&R.endsWith(".")?R.slice(B.length,-1):""},__onPolicyOptimizerTypeChanged=(P,O,N)=>{let K=__policyProfileNameFromPrefix(P);if(!K||O===N)return;let C=a.value&&a.value.parameter_policy_components||{},OM=__optimizerRequiresEligibility(O),NM=__optimizerRequiresEligibility(N);for(const R of Object.values(C)){if(!R||typeof R!="object")continue;OM&&!NM&&R.optimizer_profile===K&&(delete R.fallback_optimizer_profile,delete R.fallback_learning_rate),!OM&&NM&&R.fallback_optimizer_profile===K&&(delete R.fallback_optimizer_profile,delete R.fallback_learning_rate)}},__installPolicyProfileHooks=()=>{let H={rename:__renamePolicyProfile,canDelete:__canDeletePolicyProfile,optimizerTypeChanged:__onPolicyOptimizerTypeChanged,profileNames:__profileNames};return window.__dtsPolicyProfileHooks=H,H},__policyProfileHookOwner=__installPolicyProfileHooks(),__presetPolicyMode=_=>{let P=_&&_.parameter_policy_profiles,Cc=_&&_.parameter_policy_components,M=String(_&&_.optimization_mode||"standard").toLowerCase();if(M=="component")return P&&typeof P=="object"&&Object.keys(P).length&&Cc&&typeof Cc=="object"&&Object.keys(Cc).length?"component":"invalid-component";return"standard"},__isComponentPreset=_=>__presetPolicyMode(_)=="component",__policyBootstrapSnapshot=()=>{let R=clone(a.value||{});delete R.parameter_policy_profiles,delete R.parameter_policy_components,R.optimization_mode="standard";return __resolveGuiState(R)},__bootstrapPolicy=async()=>{if(__policyBootstrapPending.value||__policyModeGuard.value||!__isComponentMode()||__hasPolicyState())return;const G=++__policyBootstrapGeneration.value;clearTimeout(__previewTimer.value),++__previewGeneration.value,__policyBootstrapPending.value=!0,__runtimeReady.value=!1,__runtimeBlockers.value=[];try{let U=await __trainingRequest("/api/training/parameter-policy/bootstrap",__policyBootstrapSnapshot()),B=U.data&&U.data.gui_state;if(G!==__policyBootstrapGeneration.value||!__isComponentMode())return;if(!B||typeof B!="object"||!B.parameter_policy_profiles||!B.parameter_policy_components)throw new Error("Parameter Policy bootstrap 返回不完整 gui_state");__policyModeGuard.value=!0,Object.assign(a.value,{parameter_policy_profiles:clone(B.parameter_policy_profiles),parameter_policy_components:clone(B.parameter_policy_components)}),await nextTick()}catch(_){if(G!==__policyBootstrapGeneration.value||!__isComponentMode())return;__runtimeReady.value=!1,__runtimeBlockers.value=[_.message||String(_)],d.value=[_.message||String(_)]}finally{if(G===__policyBootstrapGeneration.value){__policyModeGuard.value=!1,__policyBootstrapPending.value=!1;if(__isComponentMode()&&__hasPolicyState())__refreshPreview()}}},__syncPolicyMode=async()=>{__experimentalFullBf16Ack.value=!1;if(__policyModeGuard.value)return;if(!__isComponentMode()){++__policyBootstrapGeneration.value,__policyBootstrapPending.value=!1,__admission.value=null,__runtimeReady.value=!0,__runtimeBlockers.value=[],__refreshPreview();return}__runtimeReady.value=!1;if(__hasPolicyState()){++__policyBootstrapGeneration.value,__policyBootstrapPending.value=!1,__refreshPreview();return}await __bootstrapPolicy()},__refreshPreview=()=>{clearTimeout(__previewTimer.value);const __generation=++__previewGeneration.value;__admission.value=null;if(__isComponentMode())__runtimeReady.value=!1;if(__policyBootstrapPending.value)return;__previewTimer.value=setTimeout(async()=>{try{let R=await __requestEffective();if(__generation!==__previewGeneration.value)return;C.value=R.warnings||[],__effectiveToml.value=R.toml||"",__admission.value=R.admission||null;if(__isComponentMode()){__runtimeReady.value=R.runtime_ready===!0,__runtimeBlockers.value=Array.isArray(R.runtime_blockers)?R.runtime_blockers:[],d.value=__runtimeReady.value?[]:(__runtimeBlockers.value.length?__runtimeBlockers.value:["Component runtime is not ready."])}else __runtimeReady.value=!0,__runtimeBlockers.value=[],d.value=[]}catch(_){if(__generation!==__previewGeneration.value)return;let M=_.message||String(_);__admission.value=null;if(__isComponentMode())__runtimeReady.value=!1,__runtimeBlockers.value=[M];d.value=[M],C.value=[],__effectiveToml.value="# 配置解析失败\\n# "+M}},300)},x=()=>__effectiveToml.value,L=computed(()=>x());watch(a,()=>{__experimentalFullBf16Ack.value=!1,__refreshPreview()},{deep:!0});watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);const I=()=>',
         "backend-only effective preview",
     )
     content = _replace_once(
@@ -87,7 +111,7 @@ def patch_training_layout_js(content: str) -> str:
         "optimizer eligibility registry",
     )
 
-    new_start = 'O=async()=>{if(__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value)return;__startPending.value=!0;try{let g=await __trainingRequest("/api/run",T());g.data&&g.data.task_id&&sessionStorage.setItem(`current-task:${t}`,String(g.data.task_id)),ElMessage.success("\\u8BAD\\u7EC3\\u4EFB\\u52A1\\u5DF2\\u63D0\\u4EA4\\u6210\\u529F\\uFF1A"+g.message)}catch(m){ElMessage.error(m.message||v("networkError")),console.error("There was a problem with the fetch operation:",m)}finally{__startPending.value=!1}}'
+    new_start = 'O=async()=>{if(__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0))return;const __ack=__isComponentMode()&&__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0;__experimentalFullBf16Ack.value=!1;__startPending.value=!0;try{let g=await __trainingRequest("/api/run",T(),__ack);g.data&&g.data.task_id&&sessionStorage.setItem(`current-task:${t}`,String(g.data.task_id)),ElMessage.success("\\u8BAD\\u7EC3\\u4EFB\\u52A1\\u5DF2\\u63D0\\u4EA4\\u6210\\u529F\\uFF1A"+g.message)}catch(m){ElMessage.error(m.message||v("networkError")),console.error("There was a problem with the fetch operation:",m)}finally{__experimentalFullBf16Ack.value=!1,__startPending.value=!1}}'
     content = _replace_span_once(
         content,
         'O=async()=>{const _=parseParams(n.value(a.value),t);',
@@ -148,11 +172,118 @@ def patch_training_layout_js(content: str) -> str:
         "history effective preview",
     )
 
+    # Only expose actionable consent to the checkbox, disabled prop and
+    # Start handler. Use the effective preview (including custom TOML), not
+    # an earlier switch value. Other blockers must stay visible and binding.
     content = _replace_once(
         content,
-        'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",onClick:O}',
-        'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value,onClick:O}',
+        'const __trainingRequest=',
+        'const __ackForPreview=R=>{const A=R.admission,B=R.runtime_blockers;'
+        'return R.runtime_ready===!1&&R.effective_config&&R.effective_config.full_bf16===!0'
+        '&&A&&A.status==="ack_required"&&A.requires_experimental_ack===!0'
+        '&&Array.isArray(A.runtime_blockers)&&A.runtime_blockers.length===1'
+        '&&Array.isArray(B)&&B.length===1&&typeof B[0]==="string"&&B[0]===A.runtime_blockers[0]?A:null};'
+        'const __trainingRequest=',
+        "match effective per-run consent and exclude extra blockers",
+    )
+    # A mismatched resume checkpoint can fail preview before admission, so
+    # let users correct the mode using current form values plus custom TOML.
+    # The pinned TomlParse returns undefined on incomplete input.
+    content = _replace_once(
+        content,
+        ',__hasPolicyState=()=>',
+        ',__sd3Effective=ref(null),__sd3Custom=()=>{const V=a.value&&a.value.ui_custom_params;'
+        'if(!V)return {};try{return TomlParse(V)||null}catch(_){return null}},'
+        '__sd3Mode=computed(()=>{if(t!=="sd3-lora"||!__isComponentMode())return null;'
+        'const U=__sd3Custom(),E=__sd3Effective.value||{...a.value,...U};'
+        'return E.full_bf16===!0?{checked:E.sd3_reproducible===!0,'
+        'locked:!U||"sd3_reproducible" in U}:null}),'
+        '__syncSd3Reproducible=()=>{const G=a.value;if(!G||G.sd3_reproducible!==!0)return;'
+        'const U=__sd3Custom();if(t!=="sd3-lora"||!__isComponentMode()'
+        '||U&&("sd3_reproducible" in U||(U.full_bf16??G.full_bf16)!==!0))'
+        'delete G.sd3_reproducible},__hasPolicyState=()=>',
+        "derive the SD3 mode separately from per-run consent",
+    )
+    content = _replace_once(
+        content,
+        'const __generation=++__previewGeneration.value;__admission.value=null;',
+        'const __generation=++__previewGeneration.value;__admission.value=null;__sd3Effective.value=null;',
+        "invalidate the old SD3 preview",
+    )
+    # A stale opt-in must not silently reactivate on a later mode edit.
+    content = _replace_once(
+        content,
+        'watch(a,()=>{__experimentalFullBf16Ack.value=!1,__refreshPreview()}',
+        'watch(a,()=>{__experimentalFullBf16Ack.value=!1,__syncSd3Reproducible(),__refreshPreview()}',
+        "reset inapplicable SD3 reproducible mode",
+    )
+    content = _replace_once(
+        content,
+        'let m=Pc?clone(_):findChangedDataBySchema(_,n.value);',
+        'let m=Pc?clone(_):findChangedDataBySchema(_,n.value);'
+        'if(t==="sd3-lora"&&a.value){'
+        'if(!("ui_custom_params" in m)){const U=__sd3Custom();'
+        'if(U&&"sd3_reproducible" in U){delete U.sd3_reproducible;m.ui_custom_params=stringify(U)}}'
+        'if(!("sd3_reproducible" in m))delete a.value.sd3_reproducible}',
+        "presets cannot inherit an earlier SD3 reproducible opt-in",
+    )
+    content = _replace_once(
+        content,
+        '__admission.value=R.admission||null',
+        '__sd3Effective.value=R.effective_config||null,__admission.value=__ackForPreview(R)',
+        "share the actionable preview",
+    )
+    content = _replace_once(
+        content,
+        '["Component runtime is not ready."])}else',
+        '["Component runtime is not ready."]);if(__admission.value)d.value=[]}else',
+        "show pending consent separately from config errors",
+    )
+    # Keep exactly one Vue block in both v-if branches. A plain VNode paired
+    # with a block comment corrupts the parent's dynamicChildren on a toggle.
+    start_row = (
+        'createVNode(U,{gutter:10,style:{margin:"0px 20px 10px 20px"}},{default:withCtx(()=>['
+        'createVNode(k,{span:12,style:{"padding-left":"0"}},{default:withCtx(()=>['
+        'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",'
+    )
+    reproducible = (
+        '__sd3Mode.value'
+        '?(openBlock(),createElementBlock("label",{key:"sd3-reproducible",'
+        'style:{display:"flex",alignItems:"center",gap:"8px",margin:"0 20px 10px",lineHeight:"1.4"}},['
+        'createBaseVNode("input",{type:"checkbox",checked:__sd3Mode.value.checked,'
+        'disabled:__sd3Mode.value.locked,onChange:$event=>a.value.sd3_reproducible=$event.target.checked},'
+        'null,8,["checked","disabled"]),'
+        'createTextVNode("SD3.5 Medium 可复现模式。默认注意力已观察到数值漂移。勾选后 MMDiT 使用 MATH 注意力，可能增加显存占用和训练时间。"'
+        '+(__sd3Mode.value.locked?" · 由自定义参数控制":""),1)]))'
+        ':createCommentVNode("",!0),'
+    )
+    consent = (
+        '__isComponentMode()&&__admission.value&&'
+        '__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0'
+        '?(openBlock(),createElementBlock("label",{key:"experimental-bf16",'
+        'style:{display:"flex",alignItems:"center",gap:"8px",margin:"0 20px 10px",lineHeight:"1.4"}},['
+        'createBaseVNode("input",{type:"checkbox",checked:__experimentalFullBf16Ack.value,'
+        'onChange:$event=>__experimentalFullBf16Ack.value=$event.target.checked},null,8,["checked"]),'
+        'createTextVNode("我确认本次 Start 使用实验性 Full-BF16 路径；当前仍受后端准入门槛限制")]))'
+        ':createCommentVNode("",!0),'
+    )
+    content = _replace_once(
+        content,
+        start_row + 'onClick:O}',
+        reproducible + consent + start_row +
+        'disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&'
+        '!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0),onClick:O}',
         "start pending disable",
+    )
+
+    # The original static button had no dynamic prop list, so optimized
+    # updates skipped changes to disabled after import, edit and submission.
+    start_slot = 'onClick:O},{default:withCtx(()=>[createTextVNode(toDisplayString(unref(v)("start_train")),1)]),_:1}'
+    content = _replace_once(
+        content,
+        start_slot + ')',
+        start_slot + ',8,["disabled"])',
+        "reactive start button",
     )
 
     forbidden = (
@@ -167,6 +298,8 @@ def patch_training_layout_js(content: str) -> str:
         '++__previewGeneration;',
         '__previewTimer=setTimeout',
         '__trainingRequest("/api/training/parameter-policy/bootstrap",T())',
+        'a.value.experimental_full_bf16_ack',
+        'localStorage.setItem("experimental_full_bf16_ack"',
     )
     for anchor in forbidden:
         if anchor in content:

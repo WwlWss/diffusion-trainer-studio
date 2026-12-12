@@ -50,7 +50,16 @@ class ParameterPolicyStep6FContractTests(unittest.TestCase):
             train_type: row["trainer"]
             for train_type, row in PARAMETER_POLICY_BACKEND_MATRIX.items()
         }
-        self.assertEqual(release_mapping, host_mapping)
+        # The four experimental pages use Standard training only. Preserve
+        # exact equality for the ten Component trainers and for the Host union.
+        standard_only = {
+            "moss-image-lora": "./scripts/diffsynth_train.py",
+            "moss-image-finetune": "./scripts/diffsynth_train.py",
+            "krea2-lora": "./scripts/diffsynth_train.py",
+            "krea2-finetune": "./scripts/diffsynth_train.py",
+        }
+        self.assertTrue(set(standard_only).isdisjoint(release_mapping))
+        self.assertEqual({**release_mapping, **standard_only}, host_mapping)
 
     def test_explicit_multi_gpu_component_start_remains_fail_closed(self):
         self.assertEqual(parameter_policy_gpu_selection_blockers(None), [])

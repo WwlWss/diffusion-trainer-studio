@@ -2,6 +2,7 @@
 .git/**
 venv
 .venv
+.venv-diffsynth
 **/__pycache__
 **/*.py[cod]
 .pytest_cache

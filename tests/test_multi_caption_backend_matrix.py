@@ -32,6 +32,10 @@ class MultiCaptionBackendMatrixTests(unittest.TestCase):
             "flux-finetune": "./scripts/dev/flux_train.py",
             "anima-lora": "./sd-scripts/anima_train_network.py",
             "anima-finetune": "./sd-scripts/anima_train.py",
+            "moss-image-lora": "./scripts/diffsynth_train.py",
+            "moss-image-finetune": "./scripts/diffsynth_train.py",
+            "krea2-lora": "./scripts/diffsynth_train.py",
+            "krea2-finetune": "./scripts/diffsynth_train.py",
         }
         mapping = literal_assignment(ROOT / "mikazuki" / "app" / "api.py", "trainer_mapping")
         self.assertEqual(mapping, expected)

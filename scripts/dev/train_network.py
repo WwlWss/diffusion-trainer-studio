@@ -10,6 +10,13 @@ import time
 import json
 from multiprocessing import Value
 import numpy as np
+from library import dts_parameter_policy_bridge as _dts_cli_bridge
+
+_cli_intent = _dts_cli_bridge.load_direct_trainer_intent_module()
+DirectTrainerAdmissionIntent = _cli_intent.DirectTrainerAdmissionIntent
+add_direct_trainer_admission_argument = _cli_intent.add_direct_trainer_admission_argument
+extract_direct_trainer_admission_intent = _cli_intent.extract_direct_trainer_admission_intent
+
 import toml
 
 from tqdm import tqdm
@@ -509,12 +516,21 @@ class NetworkTrainer:
 
         return loss.mean()
 
-    def train(self, args):
+    def train(self, args, admission_intent=None):
+        # QG-2-B2 carries the one-shot CLI intent separately from args.
+        # QG-2-B3 will consume it at the early/final Host Admission gates.
         session_id = random.randint(0, 2**32)
         training_started_at = time.time()
         parameter_policy_requested = bool(
             str(getattr(args, "parameter_policy_config", "") or "").strip()
         )
+        # An experimental one-shot ACK is meaningful only for Component jobs.
+        # Reject it before ordinary training verification or dataset/model work.
+        if not parameter_policy_requested and admission_intent is not None:
+            if type(admission_intent) is not DirectTrainerAdmissionIntent:
+                raise ValueError("Standard Direct Trainer requires a typed admission intent.")
+            if admission_intent.experimental_full_bf16_ack:
+                raise ValueError("Component acknowledgement is invalid for Standard Direct Trainer.")
         parameter_policy_train_type = (
             self.get_parameter_policy_train_type(args)
             if parameter_policy_requested
@@ -531,6 +547,40 @@ class NetworkTrainer:
             args,
             parameter_policy_runtime_enabled=parameter_policy_train_type is not None,
         )
+        # B3-B first Host gate runs before tokenizer/strategy initialization,
+        # dataset, logging, Accelerator and model allocation.
+        admission_snapshot = None
+        sd3_experiment = False
+        if parameter_policy_requested:
+            if type(admission_intent) is not DirectTrainerAdmissionIntent:
+                raise ValueError("Component Direct Trainer requires a typed one-shot admission intent.")
+            initial_effective_config = dict(vars(args))
+            admission_snapshot = dts_parameter_policy_bridge.preflight_direct_trainer_admission(
+                policy_path=args.parameter_policy_config,
+                train_type=parameter_policy_train_type,
+                effective_config=initial_effective_config,
+                admission_intent=admission_intent,
+            )
+            sd3_experiment = (
+                parameter_policy_train_type == "sd3-lora"
+                and admission_snapshot.is_sd3_experiment
+            )
+            if not sd3_experiment and admission_snapshot.admission.status in (
+                "blocked", "ack_required", "experimental_host_candidate"
+            ):
+                raise ValueError(
+                    "Direct Trainer early Admission is held: "
+                    + admission_snapshot.admission.status
+                    + "; " + "; ".join(admission_snapshot.admission.runtime_blockers)
+                )
+            if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
+                raise ValueError("Unsupported Direct Trainer early Admission status.")
+        sd3_reproducible = getattr(args, "sd3_reproducible", False)
+        if type(sd3_reproducible) is not bool or (sd3_reproducible and not sd3_experiment):
+            raise ValueError("sd3_reproducible must be boolean and requires admitted SD3 Component Full-BF16.")
+        if (not sd3_experiment and getattr(args, "resume", None)
+                and os.path.isfile(os.path.join(args.resume, "dts_sd3_data_order.json"))):
+            raise ValueError("Cannot resume an SD3 Component Full-BF16 checkpoint outside its original mode.")
         train_util.prepare_dataset_args(args, True)
         deepspeed_utils.prepare_deepspeed_args(args)
         setup_logging(args, reset=True)
@@ -539,7 +589,10 @@ class NetworkTrainer:
         use_dreambooth_method = args.in_json is None
         use_user_config = args.dataset_config is not None
 
-        if args.seed is None:
+        if sd3_experiment:
+            from mikazuki.sd3_full_bf16_order import resolve_order_seed
+            args.seed = resolve_order_seed(args.seed, args.resume, reproducible=sd3_reproducible)
+        elif args.seed is None:
             args.seed = random.randint(0, 2**32)
         set_seed(args.seed)
 
@@ -608,6 +661,14 @@ class NetworkTrainer:
                 val_dataset_group,
             )
 
+        sd3_order = None
+        if sd3_experiment:
+            from mikazuki.sd3_full_bf16_order import bind_order
+            sd3_order = bind_order(
+                train_dataset_group, seed=args.seed,
+                accumulation=args.gradient_accumulation_steps, resume=args.resume, reproducible=sd3_reproducible,
+            )
+
         current_epoch = Value("i", 0)
         current_step = Value("i", 0)
         ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
@@ -638,9 +699,44 @@ class NetworkTrainer:
 
         self.assert_extra_args(args, train_dataset_group, val_dataset_group)  # may change some args
 
+        # Exact final effective config must be checked after derived trainer
+        # overrides, but before Accelerator, model and network allocation.
+        if parameter_policy_requested:
+            final_effective_config = dict(vars(args))
+            admission_snapshot = dts_parameter_policy_bridge.preflight_direct_trainer_admission(
+                policy_path=args.parameter_policy_config,
+                train_type=parameter_policy_train_type,
+                effective_config=final_effective_config,
+                admission_intent=admission_intent,
+            )
+            sd3_experiment = (
+                parameter_policy_train_type == "sd3-lora"
+                and admission_snapshot.is_sd3_experiment
+            )
+            if not sd3_experiment and admission_snapshot.admission.status in (
+                "blocked", "ack_required", "experimental_host_candidate"
+            ):
+                raise ValueError(
+                    "Direct Trainer final Host Admission is held: "
+                    + admission_snapshot.admission.status
+                    + "; " + "; ".join(admission_snapshot.admission.runtime_blockers)
+                )
+            if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
+                raise ValueError("Unsupported Direct Trainer final Admission status.")
+
+        if parameter_policy_train_type == "sd3-lora":
+            if (getattr(args, "sd3_reproducible", False) is not sd3_reproducible
+                    or sd3_experiment != (sd3_order is not None)):
+                raise ValueError("SD3 execution mode changed during dataset preparation.")
+        elif getattr(args, "sd3_reproducible", False) is not False:
+            raise ValueError("sd3_reproducible requires admitted SD3 Component Full-BF16.")
+
         # acceleratorを準備する
         logger.info("preparing accelerator")
         accelerator = train_util.prepare_accelerator(args)
+        if sd3_order is not None:
+            from mikazuki.sd3_full_bf16_order import check_accelerator
+            check_accelerator(accelerator, sd3_order)
         is_main_process = accelerator.is_main_process
 
         # mixed precisionに対応した型を用意しておき適宜castする
@@ -738,16 +834,69 @@ class NetworkTrainer:
         if hasattr(network, "prepare_network"):
             network.prepare_network(args)
         if args.scale_weight_norms and not hasattr(network, "apply_max_norm_regularization"):
+            if parameter_policy_requested:
+                raise ValueError(
+                    "Component Policy cannot silently disable scale_weight_norms "
+                    "after the final Host Admission identity snapshot."
+                )
             logger.warning(
                 "warning: scale_weight_norms is specified but the network does not support it / scale_weight_normsが指定されていますが、ネットワークが対応していません"
             )
             args.scale_weight_norms = False
+        if parameter_policy_requested:
+            # A model/network hook may mutate args even without explicit
+            # assignments in this Trainer. All fields are identity-bound:
+            # never ignore drift or silently recanonicalize the snapshot.
+            from mikazuki.parameter_policy_admission import (
+                fingerprint_effective_training_config,
+            )
+            if (
+                fingerprint_effective_training_config(vars(args))
+                != admission_snapshot.effective_config_fingerprint
+            ):
+                raise ValueError(
+                    "Direct Trainer post-network effective config identity mismatch."
+                )
 
         self.post_process_network(args, accelerator, network, text_encoders, unet)
 
         # apply network to unet and text_encoder
         train_unet = not args.network_train_text_encoder_only
         train_text_encoder = self.is_train_text_encoder(args)
+        # Revalidate immediately before this actual model mutation.
+        # B3-C-SR1 PRE-APPLY IDENTITY GUARD START
+        # Pure read-only Host recheck before any LoRA adapter is attached to
+        # the actual model. The post-apply Late Session remains mandatory.
+        if parameter_policy_requested:
+            pre_apply_snapshot = dts_parameter_policy_bridge.preflight_direct_trainer_admission(
+                policy_path=args.parameter_policy_config,
+                train_type=parameter_policy_train_type,
+                effective_config=dict(vars(args)),
+                admission_intent=admission_intent,
+            )
+            try:
+                admission_snapshot.assert_matches(
+                    policy_hash=pre_apply_snapshot.policy_hash,
+                    effective_config_fingerprint=pre_apply_snapshot.effective_config_fingerprint,
+                    train_type=pre_apply_snapshot.train_type,
+                    experimental_ack=pre_apply_snapshot.experimental_ack,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Direct Trainer Pre-Apply Admission snapshot identity mismatch."
+                ) from exc
+            if pre_apply_snapshot.admission != admission_snapshot.admission:
+                raise ValueError(
+                    "Direct Trainer Pre-Apply first-party Admission classification drift."
+                )
+            if pre_apply_snapshot.admission.status not in ("inactive", "legacy_approved") and not (
+                parameter_policy_train_type == "sd3-lora" and pre_apply_snapshot.is_sd3_experiment
+            ):
+                raise ValueError(
+                    "Direct Trainer Pre-Apply Admission is held: "
+                    + pre_apply_snapshot.admission.status
+                )
+        # B3-C-SR1 PRE-APPLY IDENTITY GUARD END
         network.apply_to(text_encoder, unet, train_text_encoder, train_unet)
 
         if args.network_weights is not None:
@@ -764,6 +913,8 @@ class NetworkTrainer:
                 args=args,
                 train_type=parameter_policy_train_type,
                 roots={"network": network},
+                admission_snapshot=admission_snapshot,
+                admission_intent=admission_intent,
             )
             train_unet, train_text_encoder = self.configure_parameter_policy_training(
                 args,
@@ -840,7 +991,9 @@ class NetworkTrainer:
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
-            shuffle=True,
+            # SD3 already shuffles both bucket indices and samples by seed
+            # and epoch. Do not add a second, process-RNG-dependent sampler.
+            shuffle=sd3_order is None,
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
@@ -1054,12 +1207,22 @@ class NetworkTrainer:
         )
 
         # resumeする
+        if sd3_order is not None:
+            from mikazuki.sd3_full_bf16_order import register_order_hooks
+            register_order_hooks(accelerator, train_dataloader, sd3_order)
+        if sd3_order is not None and args.resume:
+            from mikazuki.sd3_full_bf16_state import read_rng_state, validate_saved_adapter, verify_restored_rng
+            validate_saved_adapter(args.resume, accelerator.unwrap_model(network))
+            expected_rng = read_rng_state(args.resume)
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+        if sd3_order is not None and args.resume:
+            verify_restored_rng(accelerator, expected_rng)
         if parameter_policy_session is not None:
             parameter_policy_session.assert_runtime_contract(
                 phase="post_resume",
                 accelerator=accelerator,
                 optimizer=optimizer,
+                scheduler=lr_scheduler,
             )
 
         # epoch数を計算する
@@ -1503,9 +1666,14 @@ class NetworkTrainer:
                     torch.cuda.set_rng_state(gpu_rng_state)
             random.setstate(python_rng_state)
 
+        initial_global_step = global_step
         for epoch in range(epoch_to_start, num_train_epochs):
             accelerator.print(f"\nepoch {epoch+1}/{num_train_epochs}\n")
             current_epoch.value = epoch + 1
+            if sd3_order is not None:
+                # The collator runs after __getitem__. Shuffle *before* the
+                # first fetch, including Accelerate's one-batch lookahead.
+                train_dataloader.dataset.set_current_epoch(current_epoch.value)
 
             metadata["ss_epoch"] = str(epoch + 1)
 
@@ -1555,6 +1723,10 @@ class NetworkTrainer:
 
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
+                        if parameter_policy_train_type == "sd3-lora" and args.full_bf16:
+                            count = parameter_policy_session.assert_sd3_full_bf16_gradients()
+                            if global_step == initial_global_step:
+                                accelerator.print(f"[DTS SD3 Full-BF16] {count} CUDA BF16 parameter/gradient pairs")
                         self.all_reduce_network(accelerator, network)  # sync DDP grad manually
                         if args.max_grad_norm != 0.0:
                             params_to_clip = (
@@ -1853,6 +2025,7 @@ def setup_parser() -> argparse.ArgumentParser:
     sai_model_spec.add_model_spec_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, True)
     train_util.add_training_arguments(parser, True)
+    add_direct_trainer_admission_argument(parser)
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_optimizer_arguments(parser)
@@ -2024,6 +2197,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
     args = train_util.read_config_from_file(args, parser)
+    # Consume only the final parsed Namespace; a TOML reparse restores argparse defaults.
+    # The strict one-shot intent travels separately and cannot enter training config.
+    admission_intent = extract_direct_trainer_admission_intent(args)
 
     trainer = NetworkTrainer()
-    trainer.train(args)
+    trainer.train(args, admission_intent=admission_intent)

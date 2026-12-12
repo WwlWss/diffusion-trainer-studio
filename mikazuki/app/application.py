@@ -18,6 +18,7 @@ from mikazuki.app.api_overlay import router as api_router
 from mikazuki.app.proxy import router as proxy_router
 from mikazuki.frontend_branding import frontend_asset_media_type, patch_branding_index_html
 from mikazuki.training_pages import (
+    DIFFSYNTH_PAGES,
     patch_frontend_app_js,
     virtual_asset,
     virtual_page_paths,
@@ -31,11 +32,11 @@ FRONTEND_DIST_DIR = Path("./frontend/dist")
 FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
 
 
-def _frontend_shell_response() -> Response:
+def _frontend_shell_response(*, fresh_root: bool = False) -> Response:
     index_path = FRONTEND_DIST_DIR / "index.html"
     if not index_path.is_file():
         raise HTTPException(status_code=404)
-    content = patch_branding_index_html(index_path.read_text(encoding="utf-8"))
+    content = patch_branding_index_html(index_path.read_text(encoding="utf-8"), fresh_root=fresh_root)
     return Response(content=content, media_type="text/html")
 
 
@@ -156,6 +157,15 @@ def _virtual_training_shell():
 @app.get("/finetune/anima.html")
 async def virtual_training_page():
     return _virtual_training_shell()
+
+
+async def diffsynth_training_page():
+    return _frontend_shell_response(fresh_root=True)
+
+
+for page in DIFFSYNTH_PAGES:
+    for path in (page.path, *page.aliases):
+        app.add_api_route(path, diffsynth_training_page, methods=["GET"], include_in_schema=path == page.path)
 
 
 VIRTUAL_PAGE_PATHS = virtual_page_paths()

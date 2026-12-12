@@ -60,9 +60,13 @@ class TrainingPageRoutingTests(unittest.TestCase):
         expected = {
             "/lora/chroma.html": "chroma-lora",
             "/lora/anima.html": "anima-lora",
+            "/lora/moss-image.html": "moss-image-lora",
+            "/lora/krea2.html": "krea2-lora",
             "/finetune/sdxl.html": "sdxl-full",
             "/finetune/flux.html": "flux-finetune",
             "/finetune/anima.html": "anima-finetune",
+            "/finetune/moss-image.html": "moss-image-finetune",
+            "/finetune/krea2.html": "krea2-finetune",
         }
         actual = {page.path: page.train_type for page in VIRTUAL_TRAINING_PAGES}
         self.assertEqual(actual, expected)
@@ -89,6 +93,10 @@ class TrainingPageRoutingTests(unittest.TestCase):
             "/finetune/anima.md",
             "/lora/chroma.md",
             "/lora/anima.md",
+            "/lora/moss-image.md",
+            "/lora/krea2.md",
+            "/finetune/moss-image.md",
+            "/finetune/krea2.md",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, patched)

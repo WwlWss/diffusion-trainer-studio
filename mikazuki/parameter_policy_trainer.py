@@ -22,7 +22,17 @@ from typing import Any
 
 import torch
 
-from mikazuki.parameter_policy import serialize_parameter_policy, validate_parameter_policy
+from mikazuki.parameter_policy import (
+    load_parameter_policy_sidecar,
+    serialize_parameter_policy,
+    validate_parameter_policy,
+)
+from mikazuki.direct_trainer_admission_intent import DirectTrainerAdmissionIntent
+from mikazuki.parameter_policy_admission import (
+    DirectTrainerAdmissionSnapshot,
+    assess_component_training_admission,
+    fingerprint_effective_training_config,
+)
 from mikazuki.parameter_policy_compat import parameter_policy_v1_semantic_blockers
 from mikazuki.parameter_policy_execution import (
     ParameterPolicyExecutionContract,
@@ -185,25 +195,16 @@ def _policy_path(args: object) -> str:
 
 
 def load_parameter_policy_file(path: str | os.PathLike[str]) -> tuple[dict[str, Any], str]:
-    target = Path(path)
-    if not target.is_file():
-        raise ParameterPolicyTrainerRuntimeError(
-            f"Parameter Policy file does not exist: {target}"
-        )
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ParameterPolicyTrainerRuntimeError(
-            f"Unable to read Parameter Policy JSON: {target}: {exc}"
-        ) from exc
-    try:
-        canonical = validate_parameter_policy(payload)
-    except ValueError as exc:
-        raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
+    """Share the strict canonical Host parser with Early Admission.
 
-    _canonical_path, canonical_text = serialize_parameter_policy(canonical)
-    digest = hashlib.sha256(canonical_text.encode("utf-8")).hexdigest()
-    return canonical, digest
+    Preserve the existing Trainer-specific error contract for late callers.
+    """
+    try:
+        return load_parameter_policy_sidecar(path)
+    except (TypeError, ValueError, OSError, UnicodeError) as exc:
+        raise ParameterPolicyTrainerRuntimeError(
+            f"Unable to read Parameter Policy JSON: {path}: {exc}"
+        ) from exc
 
 
 def load_parameter_policy_train_flags(
@@ -947,6 +948,25 @@ class ParameterPolicyTrainerSession:
             ).hexdigest()
         return scheduler
 
+    def assert_sd3_full_bf16_gradients(self) -> int:
+        """Check the live optimizer-owned tensors after backward, before step."""
+        if self.train_type != "sd3-lora" or self.execution_contract is None:
+            raise ParameterPolicyTrainerRuntimeError("Expected SD3 Component Full-BF16.")
+        self.assert_execution_dtype_contract()
+        parameters = self.trainable_parameters
+        if not parameters:
+            raise ParameterPolicyTrainerRuntimeError("No SD3 optimizer-owned parameters.")
+        for parameter in parameters:
+            gradient = parameter.grad
+            if (parameter.dtype != torch.bfloat16 or parameter.device.type != "cuda"
+                    or gradient is None or gradient.dtype != torch.bfloat16
+                    or gradient.device != parameter.device):
+                raise ParameterPolicyTrainerRuntimeError(
+                    "SD3 Full-BF16 requires a live CUDA BF16 gradient for each "
+                    "optimizer-owned BF16 parameter before step."
+                )
+        return len(parameters)
+
     def assert_execution_dtype_contract(self) -> None:
         if self.execution_contract is None:
             return
@@ -1138,7 +1158,7 @@ class ParameterPolicyTrainerSession:
             )
 
         expected_profiles = {
-            spec.profile_name: spec.optimizer_type
+            spec.profile_name: spec
             for spec in self.runtime_spec.optimizers
         }
         if set(children) != set(expected_profiles):
@@ -1147,7 +1167,7 @@ class ParameterPolicyTrainerSession:
             )
 
         profiles: dict[str, dict[str, Any]] = {}
-        for profile_name, optimizer_type in expected_profiles.items():
+        for profile_name, spec in expected_profiles.items():
             child = children.get(profile_name)
             if not isinstance(child, Mapping):
                 raise ParameterPolicyTrainerRuntimeError(
@@ -1158,11 +1178,17 @@ class ParameterPolicyTrainerSession:
                 raise ParameterPolicyTrainerRuntimeError(
                     f"Checkpoint optimizer progress child {profile_name!r} has no state_dict."
                 )
+            if self.train_type == "sd3-lora" and self.execution_contract is not None:
+                from mikazuki.sd3_full_bf16_state import checked_sd3_step_values
+                try:
+                    values = checked_sd3_step_values(child_state, spec)
+                except ValueError as exc:
+                    raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
+            else:
+                values = sorted(set(_collect_optimizer_step_values(child_state)))
             profiles[profile_name] = {
-                "optimizer_type": optimizer_type,
-                "step_values": sorted(
-                    set(_collect_optimizer_step_values(child_state))
-                ),
+                "optimizer_type": spec.optimizer_type,
+                "step_values": values,
             }
         return profiles
 
@@ -1263,11 +1289,18 @@ class ParameterPolicyTrainerSession:
                 raise ParameterPolicyTrainerRuntimeError(
                     f"Checkpoint progress Profile {profile_name!r} has invalid step_values."
                 )
+        if self.train_type == "sd3-lora":
+            from mikazuki.sd3_full_bf16_order import validate_progress
+            try:
+                validate_progress(input_dir, payload)
+            except ValueError as exc:
+                raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
         return dict(payload)
 
     def _verify_pending_resume_progress(
         self,
         optimizer: object,
+        scheduler: object | None = None,
     ) -> None:
         pending = self._pending_resume_progress
         if pending is None:
@@ -1285,6 +1318,15 @@ class ParameterPolicyTrainerSession:
                 "Loaded optimizer progress does not match the resume checkpoint "
                 "progress evidence."
             )
+        if self.train_type == "sd3-lora":
+            from mikazuki.sd3_full_bf16_order import check_scheduler_clock
+            composite = _unwrap_composite_scheduler(scheduler)
+            if composite is None:
+                raise ParameterPolicyTrainerRuntimeError("SD3 resume requires the loaded scheduler.")
+            try:
+                check_scheduler_clock(composite.state_dict(), pending["scheduler"]["last_epoch"])
+            except ValueError as exc:
+                raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
         checkpoint_id = pending.get("checkpoint_id")
         if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
             raise ParameterPolicyTrainerRuntimeError(
@@ -1300,6 +1342,7 @@ class ParameterPolicyTrainerSession:
         phase: str,
         accelerator: object | None = None,
         optimizer: object | None = None,
+        scheduler: object | None = None,
     ) -> None:
         phase_name = str(phase or "").strip()
         if not phase_name:
@@ -1329,7 +1372,7 @@ class ParameterPolicyTrainerSession:
                 self.execution_contract is not None
                 and phase_name == "post_resume"
             ):
-                self._verify_pending_resume_progress(optimizer)
+                self._verify_pending_resume_progress(optimizer, scheduler)
         except ParameterPolicyTrainerRuntimeError as exc:
             raise ParameterPolicyTrainerRuntimeError(
                 f"Parameter Policy runtime contract failed at {phase_name}: {exc}"
@@ -1556,9 +1599,16 @@ class ParameterPolicyTrainerSession:
             del models
             self.validate_checkpoint_manifest(input_dir, scheduler=scheduler)
             if self.execution_contract is not None:
-                self._pending_resume_progress = self._load_checkpoint_progress(
-                    input_dir
-                )
+                progress = self._load_checkpoint_progress(input_dir)
+                if self.train_type == "sd3-lora":
+                    from mikazuki.sd3_full_bf16_state import validate_saved_children
+                    try:
+                        validate_saved_children(input_dir, _unwrap_composite_optimizer(optimizer), progress)
+                    except (KeyError, TypeError, ValueError, OSError) as exc:
+                        raise ParameterPolicyTrainerRuntimeError(
+                            f"Invalid SD3 optimizer/scheduler state: {exc}"
+                        ) from exc
+                self._pending_resume_progress = progress
             self.assert_runtime_contract(
                 phase="checkpoint_load",
                 accelerator=accelerator if optimizer is not None else None,
@@ -1620,12 +1670,67 @@ def create_parameter_policy_session(
     args: object,
     train_type: str,
     roots: Mapping[str, Any],
+    admission_snapshot: DirectTrainerAdmissionSnapshot,
+    admission_intent: DirectTrainerAdmissionIntent,
     structural_frozen_parameters: Iterable[Any] = (),
 ) -> ParameterPolicyTrainerSession:
     """Compile one trainer job into routing/runtime ownership exactly once."""
 
+    # Late gate requires the exact out-of-band invocation identity. Neither a
+    # caller-owned bool nor a serialized config field may authorize execution.
+    if type(admission_snapshot) is not DirectTrainerAdmissionSnapshot:
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission requires a first-party frozen snapshot."
+        )
+    if type(admission_intent) is not DirectTrainerAdmissionIntent:
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission requires typed one-shot CLI intent."
+        )
     effective_config = _effective_config(args)
     policy, policy_hash = load_parameter_policy_file(_policy_path(args))
+
+    # The final B3-B snapshot was bound before model allocation. Independently
+    # re-read the sidecar and all effective args before touching parameter roots.
+    late_backend = str(train_type or "").strip().lower()
+    try:
+        admission_snapshot.assert_matches(
+            policy_hash=policy_hash,
+            effective_config_fingerprint=fingerprint_effective_training_config(effective_config),
+            train_type=late_backend,
+            experimental_ack=admission_intent.experimental_full_bf16_ack,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission snapshot identity mismatch."
+        ) from exc
+
+    # The Early decision is not a launch credential. Reclassify the *actual*
+    # reloaded Policy and current config through the first-party Host gate.
+    late_admission = assess_component_training_admission(
+        policy,
+        train_type=late_backend,
+        effective_config=effective_config,
+        purpose="direct_trainer",
+        experimental_ack=admission_intent.experimental_full_bf16_ack,
+    )
+    if late_admission != admission_snapshot.admission:
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission result drifted from the frozen snapshot."
+        )
+    sd3_experiment = (
+        late_backend == "sd3-lora" and admission_snapshot.is_sd3_experiment
+        and admission_intent.experimental_full_bf16_ack is True
+    )
+    if not sd3_experiment and late_admission.status in ("blocked", "ack_required", "experimental_host_candidate"):
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission remains held: "
+            + late_admission.status + "; "
+            + "; ".join(late_admission.runtime_blockers)
+        )
+    if not sd3_experiment and late_admission.status not in ("inactive", "legacy_approved"):
+        raise ParameterPolicyTrainerRuntimeError(
+            "Late Direct Trainer Admission status is not executable."
+        )
 
     semantic_blockers = parameter_policy_v1_semantic_blockers(
         effective_config,
@@ -1645,6 +1750,7 @@ def create_parameter_policy_session(
         train_type=train_type,
         effective_config=effective_config,
         require_assets=True,  # Direct trainer must never inherit Preview's bypass.
+        **({"sd3_admission": late_admission} if sd3_experiment else {}),
     )
     if execution_blockers:
         raise ParameterPolicyTrainerRuntimeError(

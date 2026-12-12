@@ -49,7 +49,11 @@ _CAPABILITIES: tuple[OptimizerCapability, ...] = (
     OptimizerCapability("Lion8bit", "supported", True, True, "normal", dependency="bitsandbytes"),
     OptimizerCapability("PagedLion8bit", "supported", True, True, "normal", dependency="bitsandbytes"),
     OptimizerCapability("SGDNesterov", "supported", True, True, "normal", implementation="torch.optim.SGD"),
-    OptimizerCapability("SGDNesterov8bit", "supported", True, True, "normal", dependency="bitsandbytes"),
+    OptimizerCapability(
+        "SGDNesterov8bit", "supported", True, True, "normal",
+        dependency="bitsandbytes==0.46.0",
+        implementation="mikazuki.sgd_nesterov_8bit.SGDNesterov8bit",
+    ),
     OptimizerCapability(
         "RAdamScheduleFree",
         "supported",
@@ -375,6 +379,29 @@ def validate_muon_arguments(arguments: Mapping[str, Any] | None) -> dict[str, An
     return result
 
 
+def validate_sgd_nesterov_8bit_arguments(arguments: Mapping[str, Any]) -> None:
+    """Validate the subset implemented with bitsandbytes blockwise state."""
+
+    fixed = {"nesterov": True, "dampening": 0, "block_wise": True, "percentile_clipping": 100}
+    for key, value in arguments.items():
+        if key in fixed:
+            expected = fixed[key]
+            if value != expected or isinstance(value, bool) != isinstance(expected, bool):
+                raise ValueError(f"SGDNesterov8bit requires {key}={expected!r}.")
+        elif key == "min_8bit_size":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("SGDNesterov8bit min_8bit_size must be a nonnegative integer.")
+        elif key in {"momentum", "weight_decay"}:
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
+                raise ValueError(f"SGDNesterov8bit {key} must be a finite number.")
+            if key == "momentum" and not 0 < value < 1:
+                raise ValueError("SGDNesterov8bit requires 0 < momentum < 1.")
+            if key == "weight_decay" and value < 0:
+                raise ValueError("SGDNesterov8bit requires weight_decay >= 0.")
+        else:
+            raise ValueError(f"Unsupported SGDNesterov8bit argument {key!r}.")
+
+
 def normalize_optimizer_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
     """Canonicalize a profile into JSON-safe host configuration.
 
@@ -405,6 +432,8 @@ def normalize_optimizer_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
         args = validate_muon_arguments(raw_args)
     else:
         args = _canonical_json_value(dict(raw_args), field="args")
+        if optimizer_type == "SGDNesterov8bit":
+            validate_sgd_nesterov_8bit_arguments(args)
 
     return {"type": capability.name, "args": args}
 

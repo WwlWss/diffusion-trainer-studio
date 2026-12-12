@@ -19,7 +19,8 @@ def assert_js_expression_compiles(testcase: unittest.TestCase, source: str, labe
     if expression.endswith(";"):
         expression = expression[:-1].rstrip()
     body = "return (\n" + expression + "\n);"
-    completed = subprocess.run([node, "-e", f"new Function({json.dumps(body)});"], capture_output=True, text=True)
+    # Large generated schemas exceed the Windows command-line length limit.
+    completed = subprocess.run([node, "-"], input=f"new Function({json.dumps(body)});", capture_output=True, encoding="utf-8")
     testcase.assertEqual(completed.returncode, 0, f"{label} transformed schema is not valid JavaScript:\n{completed.stderr}")
 
 
@@ -143,7 +144,7 @@ assert.equal(epochs.dict.sd3_training_target_epochs.meta.default, 20);
 assert.equal(activeMode({sd3_training_target_mode:"unknown"}), null);
 """.replace("FRAGMENT", json.dumps(expression))
         completed = subprocess.run(
-            [node, "-e", script], capture_output=True, text=True
+            [node, "-"], input=script, capture_output=True, encoding="utf-8"
         )
         self.assertEqual(
             completed.returncode, 0,

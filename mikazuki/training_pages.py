@@ -36,6 +36,33 @@ class TrainingPage:
         return f"training-{self.slug}.page.js"
 
 
+def _diffsynth_page(model: str, title: str, mode: str) -> TrainingPage:
+    base = f"/{mode}/{model}"
+    caption = "LoRA 训练" if mode == "lora" else "全参微调"
+    minimum = "76" if model == "moss-image" else "191"
+    target = ("只训练 DiT 的 LoRA 适配器" if mode == "lora"
+              else f"训练整个 DiT，仅参数、梯度和 AdamW 状态即约需 {minimum} GiB 显存")
+    return TrainingPage(
+        key=f"v-train-{model}-{mode}",
+        path=f"{base}.html",
+        aliases=(base, f"{base}.md"),
+        title=f"{title} {caption}",
+        train_type=f"{model}-{mode}",
+        file_path=f"{mode}/{model}.md",
+        description=(
+            f"实验功能，需独立安装 DiffSynth-Studio。{target}，冻结文本编码器和 VAE。"
+            "使用单卡 BF16 混合精度，每批一张图。"
+        ),
+    )
+
+
+DIFFSYNTH_PAGES = tuple(
+    _diffsynth_page(model, title, mode)
+    for model, title in (("moss-image", "MOSS-Image"), ("krea2", "Krea 2 RAW"))
+    for mode in ("lora", "finetune")
+)
+
+
 VIRTUAL_TRAINING_PAGES = (
     TrainingPage(
         key="v-train-chroma-lora",
@@ -82,6 +109,7 @@ VIRTUAL_TRAINING_PAGES = (
         file_path="finetune/anima.md",
         description="Anima 全参微调：固定使用 sd-scripts/anima_train.py。",
     ),
+    *DIFFSYNTH_PAGES,
 )
 
 # Chroma deliberately has no full-finetune page: this repository currently has
@@ -557,6 +585,8 @@ def patch_frontend_app_js(content: str) -> str:
         '{"text":"Flux LoRA","link":"/lora/flux.md"},'
         '{"text":"Chroma LoRA","link":"/lora/chroma.md"},'
         '{"text":"Anima LoRA","link":"/lora/anima.md"},'
+        '{"text":"MOSS-Image LoRA","link":"/lora/moss-image.md"},'
+        '{"text":"Krea 2 RAW LoRA","link":"/lora/krea2.md"},'
         '{"text":"SD3.5","link":"/lora/sd3.md"},'
         '{"text":"\\u5DE5\\u5177","link":"/lora/tools.md"},'
         '{"text":"\\u53C2\\u6570\\u8BE6\\u89E3","link":"/lora/params.md"}]},'
@@ -564,7 +594,9 @@ def patch_frontend_app_js(content: str) -> str:
         '{"text":"SD1.5 / SD2 DreamBooth","link":"/dreambooth/index.md"},'
         '{"text":"SDXL Finetune","link":"/finetune/sdxl.md"},'
         '{"text":"Flux Finetune","link":"/finetune/flux.md"},'
-        '{"text":"Anima Finetune","link":"/finetune/anima.md"}]}'
+        '{"text":"Anima Finetune","link":"/finetune/anima.md"},'
+        '{"text":"MOSS-Image Finetune","link":"/finetune/moss-image.md"},'
+        '{"text":"Krea 2 RAW Finetune","link":"/finetune/krea2.md"}]}'
     )
     if old_lora_children not in content:
         raise RuntimeError("Frontend sidebar anchor not found; pinned frontend layout changed")
