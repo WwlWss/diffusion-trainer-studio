@@ -127,6 +127,16 @@ def rehydrate_trainer_config(
     it became trainer LR=1) cannot be recovered, but re-preparing the returned
     state yields an equivalent trainer configuration.
     """
+    from mikazuki.diffsynth_standard import TRAIN_TYPES, standard_config
+
+    if page_train_type in TRAIN_TYPES:
+        if sidecars:
+            raise ValueError("标准 DiffSynth 配置不包含附加文件。")
+        config = standard_config(effective_config, page_train_type)
+        config.pop("model_train_type")
+        return config
+    if effective_config.get("model_train_type") in TRAIN_TYPES:
+        raise ValueError("请在匹配的 MOSS-Image 或 Krea 2 页面导入。")
     config = deepcopy(effective_config)
     overrides = checked_sd3_overrides(config, parse_ui_custom_params(config.get("ui_custom_params")))
     if "sd3_reproducible" in overrides:

@@ -73,6 +73,7 @@ class TrainingGpuRuntimeTests(unittest.TestCase):
             "flux-finetune",
             "anima-lora",
             "anima-finetune",
+            "moss-image-lora", "moss-image-finetune", "krea2-lora", "krea2-finetune",
         }
         for backend in expected:
             self.assertIn(f'"{backend}"', api_source, backend)

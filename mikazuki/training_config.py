@@ -10,6 +10,7 @@ from typing import Literal, Optional
 # low-dependency first-party adapter imports Policy and optimizer metadata,
 # but never imports training_config at module initialization.
 from mikazuki.parameter_policy_admission import ComponentAdmission
+from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES, prepare_standard
 
 from mikazuki.anima_effective_config import prepare_anima_config, validate_post_override_anima_config
 from mikazuki.full_trainer_contract import normalize_validate_flux_full, normalize_validate_sdxl_full
@@ -34,6 +35,7 @@ PAGE_BACKEND_MAP = {
     "sdxl-full": "sdxl-finetune", "sdxl-finetune": "sdxl-finetune", "flux-lora": "flux-lora",
     "chroma-lora": "chroma-lora", "anima-lora": "anima-lora", "flux-finetune": "flux-finetune",
     "anima-finetune": "anima-finetune", "sd3-lora": "sd3-lora",
+    **{name: name for name in DIFFSYNTH_TYPES},
 }
 
 
@@ -205,6 +207,16 @@ def prepare_training_config(
     launch: bool = False, toml_path: str | None = None,
 ) -> PreparedTrainingConfig:
     """Compile raw GUI state into the one effective config used everywhere."""
+    embedded = raw_config.get("model_train_type")
+    requested = page_train_type or embedded
+    if requested in DIFFSYNTH_TYPES:
+        config, gpu_ids = prepare_standard(raw_config, requested)
+        backend, trainer = resolve_backend(config, requested)
+        return PreparedTrainingConfig(backend, trainer, config, gpu_ids, [
+            "实验性标准训练，仅优化 DiT，冻结文本编码器和 VAE。需单卡 BF16 和独立的 DiffSynth 环境。",
+        ])
+    if embedded in DIFFSYNTH_TYPES:
+        raise ValueError("不能将 MOSS-Image 或 Krea 2 配置用于其他页面。")
     config = apply_raw_gui_semantics(raw_config, page_train_type=page_train_type)
     warnings: list[str] = []
     gpu_ids = config.pop("gpu_ids", None)

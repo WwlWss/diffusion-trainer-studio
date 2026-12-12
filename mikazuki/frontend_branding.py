@@ -183,7 +183,7 @@ def about_html() -> str:
 """.strip()
 
 
-def patch_branding_index_html(content: str) -> str:
+def patch_branding_index_html(content: str, *, fresh_root: bool = False) -> str:
     """Patch the pinned pre-rendered shell before it reaches the browser.
 
     VuePress ships an SSR snapshot in ``dist/index.html``. Leaving that snapshot
@@ -232,6 +232,15 @@ def patch_branding_index_html(content: str) -> str:
     for anchor in forbidden:
         if anchor in content:
             raise RuntimeError(f"Legacy project branding survived frontend shell patch: {anchor}")
+    if fresh_root:
+        # Hydrating the homepage sidebar on a direct training page visit
+        # preserves stale hrefs and hides the active section. Let Vue mount
+        # the current route, keeping the branded fallback for no-JS clients.
+        content = _replace_once(
+            content, '<div id="app">', '<div id="app"></div><noscript><div>', "fresh training root",
+        )
+        boot = f'<script type="module" src="/assets/{APP_ASSET}" defer></script>'
+        content = _replace_once(content, boot, "</noscript>" + boot, "training fallback")
     return content
 
 

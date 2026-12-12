@@ -49,13 +49,26 @@ def run_prepared_train(
         ):
             raise ValueError("Invalid Request admission intent for this Start invocation.")
 
+    from mikazuki.diffsynth_standard import TRAINER as DIFFSYNTH_TRAINER, TRAIN_TYPES as DIFFSYNTH_TYPES, worker_python
+
+    isolated = trainer_file == DIFFSYNTH_TRAINER
+    if isolated or page_train_type in DIFFSYNTH_TYPES:
+        if not isolated or page_train_type not in DIFFSYNTH_TYPES or (
+            admission_intent and admission_intent.experimental_full_bf16_ack
+        ):
+            raise ValueError("DiffSynth requires a matching Standard page and trainer.")
+        if gpu_ids and len(gpu_ids) > 1:
+            raise ValueError("DiffSynth 仅支持单卡训练。")
+        if not worker_python().is_file():
+            return APIResponse(status="error", message="请先运行 python tools/install_diffsynth.py。")
+
     try:
         selected_gpu_ids, gpu_names = validate_cuda_training_runtime(gpu_ids)
     except RuntimeError as exc:
         log.error(f"GPU preflight failed / GPU 启动检查失败: {exc}")
         return APIResponse(status="error", message=str(exc))
 
-    if not ACCELERATE_GPU_CONFIG.is_file():
+    if not isolated and not ACCELERATE_GPU_CONFIG.is_file():
         message = f"Missing DTS GPU Accelerate config: {ACCELERATE_GPU_CONFIG}"
         log.error(message)
         return APIResponse(status="error", message=message)
@@ -75,6 +88,11 @@ def run_prepared_train(
         "--config_file",
         toml_path,
     ]
+    if isolated:
+        args = [
+            str(worker_python()), "-I", "-u", "-X", "utf8", trainer_file,
+            "--train_type", page_train_type, "--config_file", toml_path,
+        ]
     if (
         admission_intent is not None
         and admission_intent.origin == "webui_start"
@@ -92,7 +110,7 @@ def run_prepared_train(
     if selected_gpu_ids:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(selected_gpu_ids)
         log.info(f"Using GPU(s) / 使用 GPU: {selected_gpu_ids}")
-        if len(selected_gpu_ids) > 1:
+        if not isolated and len(selected_gpu_ids) > 1:
             args[3:3] = ["--multi_gpu", "--num_processes", str(len(selected_gpu_ids))]
             if sys.platform == "win32":
                 env["USE_LIBUV"] = "0"

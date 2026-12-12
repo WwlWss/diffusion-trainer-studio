@@ -47,6 +47,10 @@ Diffusion Trainer Studio（DTS）是一套面向多种 Diffusion 模型架构的
 | Chroma | 支持 | — |
 | Anima / Anima 2.9B | 支持 | 支持 |
 | SD3 / SD3.5 | 支持 | — |
+| MOSS-Image Base / SFT | 实验性支持 | 实验性 DiT 全参 |
+| Krea 2 RAW | 实验性支持 | 实验性 DiT 全参 |
+
+四个新增入口使用 Standard 模式。独立环境安装、模型文件和显存下限见 [MOSS-Image 与 Krea 2 RAW 训练指南](docs/moss-krea2.md)。
 
 Anima 的 2.9B 模型、Block Swap、Qwen3 联合训练等额外说明见 [ANIMA.md](ANIMA.md)。
 

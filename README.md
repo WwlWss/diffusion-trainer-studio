@@ -49,6 +49,10 @@ The WebUI currently exposes these main paths:
 | Chroma | Yes | — |
 | Anima / Anima 2.9B | Yes | Yes |
 | SD3 / SD3.5 | Yes | — |
+| MOSS-Image Base / SFT | Experimental | Experimental DiT |
+| Krea 2 RAW | Experimental | Experimental DiT |
+
+See the [optional DiffSynth training guide](docs/moss-krea2.md) for the separate environment, local weights and GPU memory requirements. These four paths use Standard mode only.
 
 Anima has additional controls documented in [ANIMA.md](ANIMA.md), including 2.9B model selection, block swapping and optional Qwen3 joint training.
 

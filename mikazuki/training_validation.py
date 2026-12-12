@@ -25,7 +25,17 @@ def validate_prepared_config(
     its checks are read-only and ordered model/assets before dataset so a bad
     model can never trigger changes to a user's dataset directory.
     """
+    from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES, training_inputs, worker_python
+
     config = prepared.config
+    if prepared.train_type in DIFFSYNTH_TYPES:
+        if check_paths:
+            if check_trainer:
+                validate_prepared_trainer(prepared, exists=exists)
+            training_inputs(config)
+            if not worker_python().is_file():
+                raise ValueError("未安装 DiffSynth 独立环境，请运行 python tools/install_diffsynth.py。")
+        return
 
     # Multi-Caption selects and processes text dynamically per exposure. V1
     # therefore cannot share a single cached Text Encoder embedding per image.

@@ -242,6 +242,18 @@ def prepare_request_config(
             "per-job controls; Trainer config and ui_custom_params cannot set them."
         )
 
+    from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES
+
+    # Validate before any legacy editor, prompt or custom override can discard fields.
+    if (page_type or config.get("model_train_type")) in DIFFSYNTH_TYPES:
+        if admission_intent.experimental_full_bf16_ack:
+            raise ValueError("Experimental Full-BF16 acknowledgement requires Component mode.")
+        prepared = prepare_training_config(
+            config, page_train_type=page_type, resolve_backend=legacy_api.resolve_training_backend,
+        )
+        prepared.admission_intent = RequestAdmissionIntent()
+        return prepared
+
     train_utils.fix_config_types(config)
     normalize_parameter_policy_editor_state(config)
     policy_path, policy_sidecars, policy = build_parameter_policy_sidecar(config, page_type)

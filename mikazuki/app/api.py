@@ -24,6 +24,8 @@ from mikazuki.app.models import (
 from mikazuki.log import log
 from mikazuki.tagger.interrogator import available_interrogators, on_interrogate
 from mikazuki.tasks import tm
+from mikazuki.training_pages import DIFFSYNTH_PAGES
+from mikazuki.training_schema_factory import diffsynth_schema
 from mikazuki.utils import train_utils
 from mikazuki.utils.devices import printable_devices
 from mikazuki.utils.tk_window import open_directory_selector, open_file_selector
@@ -53,6 +55,10 @@ trainer_mapping = {
     "flux-finetune": "./scripts/dev/flux_train.py",
     "anima-lora": "./sd-scripts/anima_train_network.py",
     "anima-finetune": "./sd-scripts/anima_train.py",
+    "moss-image-lora": "./scripts/diffsynth_train.py",
+    "moss-image-finetune": "./scripts/diffsynth_train.py",
+    "krea2-lora": "./scripts/diffsynth_train.py",
+    "krea2-finetune": "./scripts/diffsynth_train.py",
 }
 
 # Values that are genuinely Anima-specific and must never leak into Flux or
@@ -218,6 +224,11 @@ def resolve_training_backend(config: dict, model_train_type: str) -> Tuple[str, 
     if model_train_type not in trainer_mapping:
         raise ValueError(f"Unsupported training backend: {model_train_type}")
 
+    from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES
+
+    if model_train_type in DIFFSYNTH_TYPES:
+        return model_train_type, trainer_mapping[model_train_type]
+
     model_type = config.get("model_type")
     anima_training_mode = config.pop("anima_training_mode", None)
 
@@ -375,6 +386,9 @@ async def load_schemas():
     _append_schema("chroma-lora", _fixed_flux_family_schema(family, "chroma", "chroma-lora"), lambda_hash)
     _append_schema("anima-lora", _fixed_flux_family_schema(family, "anima", "anima-lora", "lora"), lambda_hash)
     _append_schema("anima-finetune", _fixed_flux_family_schema(family, "anima", "anima-finetune", "finetune"), lambda_hash)
+
+    for page in DIFFSYNTH_PAGES:
+        _append_schema(page.train_type, diffsynth_schema(page.train_type), lambda_hash)
 
 
 async def load_presets():
@@ -566,6 +580,8 @@ async def get_files(pick_type) -> APIResponse:
         "model-file": {"type": "file", "path": "./sd-models", "filter": "(.safetensors|.ckpt|.pt|.pth)"},
         "model-saved-file": {"type": "file", "path": "./output", "filter": "(.safetensors|.ckpt|.pt)"},
         "train-dir": {"type": "folder", "path": "./train", "filter": None},
+        "tokenizer-dir": {"type": "folder", "path": "./sd-models", "filter": None},
+        "output-dir": {"type": "folder", "path": "./output", "filter": None},
     }
     if pick_type not in pick_preset:
         return APIResponseFail(message="Invalid request")
@@ -582,12 +598,16 @@ async def get_files(pick_type) -> APIResponse:
                 "name": file.name,
                 "size": f"{round(file.stat().st_size / (1024 ** 3), 2)} GB",
             })
-    else:
-        for folder in path.iterdir():
+    elif path.is_dir():
+        # Tokenizers usually live under a model's tokenizer/ subdirectory.
+        folders = path.iterdir()
+        if pick_type == "tokenizer-dir":
+            folders = (item.parent for item in path.rglob("tokenizer.json") if item.is_file())
+        for folder in folders:
             if folder.is_dir() and folder.name not in {".ipynb_checkpoints", ".DS_Store"}:
                 result_list.append({
                     "path": str(folder.resolve().absolute()).replace("\\", "/"),
-                    "name": folder.name,
+                    "name": folder.relative_to(path).as_posix(),
                     "size": 0,
                 })
     return APIResponseSuccess(data={"files": result_list})
