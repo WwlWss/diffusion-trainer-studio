@@ -224,6 +224,34 @@ class QualityTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 audit._validate_trace(trace, self.inputs, self.design, self.files)
 
+    def test_consistently_reused_conditioning(self):
+        for target in ("holdout", "prompt", "cross"):
+            trace = deepcopy(self.trace)
+            for v in trace.values():
+                val, gen = v["validation"], v["generation"]
+                source = gen["tea"] if target == "prompt" else val[0]
+                for row in (val[6:12] if target == "holdout" else [gen["fox"]]):
+                    for key in ("context_sha256", "pooled_sha256"):
+                        row[key] = source[key]
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "conditioning"):
+                audit._validate_trace(trace, self.inputs, self.design, self.files)
+
+    def test_different_prompts_cannot_share_generated_latents(self):
+        for label in ("base", "R2"):
+            trace = deepcopy(self.trace)
+            trace[label]["generation"]["fox"]["latent_sha256"] = trace["base"]["generation"]["tea"]["latent_sha256"]
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "Reused latent"):
+                audit._validate_trace(trace, self.inputs, self.design, self.files)
+
+    def test_partial_text_overlap_and_same_prompt_across_adapters(self):
+        trace = deepcopy(self.trace)
+        for v in trace.values():
+            for row in v["validation"]:
+                row["pooled_sha256"] = _hash("shared")
+            v["generation"]["fox"]["context_sha256"] = v["generation"]["tea"]["context_sha256"]
+            v["generation"]["tea"]["latent_sha256"] = _hash("same-prompt")
+        self.assertEqual(audit._validate_trace(trace, self.inputs, self.design, self.files), self.keys)
+
     def test_changed_png_rehashed_summary(self):
         path = self.out / "R1-tea.png"
         self.replace(path, (self.out / "R2-tea.png").read_bytes())

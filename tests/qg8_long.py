@@ -106,6 +106,31 @@ All random states loaded SD3 resumed at completed
             with self.assertRaises(ValueError):
                 review._recorded_path(folder.resolve(), "../b")
 
+    def test_contradictory_independent_verdict(self):
+        pair = dict(step=128, all_required_streams_equal=True, weights_equal=True,
+                    optimizer_equal=True, scheduler_equal=True, diff_weights_bf16_words=0,
+                    diff_optimizer_bf16_words=0)
+        expected = {"A128-vs-C128": 128}
+        review._pair_checks({"A128-vs-C128": pair}, expected)
+        for key, value in (("weights_equal", False), ("optimizer_equal", 1), ("scheduler_equal", False),
+                           ("diff_weights_bf16_words", 1), ("diff_optimizer_bf16_words", False),
+                           ("step", 96), ("all_required_streams_equal", False)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                review._pair_checks({"A128-vs-C128": {**pair, key: value}}, expected)
+        with self.assertRaises(ValueError):
+            review._pair_checks({}, expected)
+
+    def test_chained_resume_must_match_independent_parent(self):
+        common = dict(epoch=32, step=128, rng={}, checkpoint_id="b"*32, model_sha256="0"*64,
+                      tensor_data_sha256="a"*64)
+        observed = dict(**common, resume_source_checkpoint_id="c"*32)
+        cross = dict(**common, resume_source="c"*32, scheduler_count=129)
+        review._crosscheck_record(cross, observed)
+        for key, value in (("resume_source", "d"*32), ("epoch", 64), ("step", 96),
+                           ("scheduler_count", 128), ("rng", {"torch_cuda": "d"*64})):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                review._crosscheck_record({**cross, key: value}, observed)
+
     def test_no_promotion_even_on_numerical_pass(self):
         full = {x.profile: dict(case_id=x.case_id, losses=dict(passed=True), memory_passed=True)
                 for x in (review.R1, review.R2)}

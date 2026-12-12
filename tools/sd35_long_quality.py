@@ -154,12 +154,21 @@ def _validate_trace(trace, inputs, spec, files):
         raw, first = _noise(p["seed"])
         common[name] = dict(seed=p["seed"], steps=sampling["steps"], noise_sha256=raw, first_input_sha256=first,
                             **_hashes(trace["base"]["generation"][name], "context", "pooled"))
+    # A truncated encoder can yield the same pooled vector for distinct
+    # captions. Check both encodings together across all seven text inputs.
+    conditions = {(r["context_sha256"], r["pooled_sha256"]) for r in rows}
+    conditions.update((r["context_sha256"], r["pooled_sha256"]) for r in common.values())
+    require(len(conditions) == 4 + len(common), "Reused text conditioning across images or prompts")
     expected = {}
+    latent_prompts = {}
     for label in _LABELS:
         generation = {}
         for name, item in common.items():
             generation[name] = dict(**item, **_hashes(trace[label]["generation"][name], "latent"),
                                     png_sha256=files[f"{label}-{name}.png"])
+            # A given prompt need not change under every adapter.
+            latent = generation[name]["latent_sha256"]
+            require(latent_prompts.setdefault(latent, name) == name, "Reused latent across different prompts")
         sha = None if label == "base" else inputs["adapters"][label]["sha256"]
         expected[label] = dict(validation=rows, generation=generation, adapter_sha256=sha,
                                errors_sha256=files[f"{label}.safetensors"])

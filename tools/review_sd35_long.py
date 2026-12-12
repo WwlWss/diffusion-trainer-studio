@@ -118,7 +118,7 @@ def _updates(first, second):
     return {name: stats["effective_frobenius"] for name, stats in delta["components"].items()}
 
 
-def _profile(root, source, plan, models, ref, ids):
+def _profile(root, source, plan, models, ref, ids, independent):
     case = Case(ref.profile, SEED, "math", True)
     folder = root / "long" / case.profile
     epochs = TARGET // case.boundary
@@ -126,9 +126,12 @@ def _profile(root, source, plan, models, ref, ids):
     model = plan["inputs"][models["pretrained_model_name_or_path"]]
     policy = digest(source / (case.profile + ".json"))
     states, paths, peaks, comparisons, updates = {}, {}, {}, [], {}
+    traces = {}
+    require(len(independent["states"]) == 10, "Incomplete independent states")
     for role, start, parent in RUNS:
         command = plan["runs"][case.profile + role]
         log, trace = _run_record(folder, command)
+        traces[role] = trace
         if not start:
             reference = trace
         _check_trace(trace, case, samples, start, reference)
@@ -151,6 +154,7 @@ def _profile(root, source, plan, models, ref, ids):
             state._equal(row["optimizer_parameters"], dict(ref.optimizer_parameters), "optimizer assignments")
             require(row["checkpoint_id"] not in ids, "Reused checkpoint ID")
             ids.add(row["checkpoint_id"])
+            _crosscheck_record(independent["states"][role + ("final" if final else str(step))], row)
             if final:
                 _compare(row, states[role, TARGET], path, paths[role, TARGET])
                 continue
@@ -166,6 +170,7 @@ def _profile(root, source, plan, models, ref, ids):
                   epochs=epochs, completed_epochs=start // case.boundary)
         require("sd3_reproducible enabled" in log, "Missing production math selection")
     require(comparisons == ["AB96", "AB128", "AC128", "BC128"], "Incomplete overlap")
+    _independent_profile(independent, ref, traces)
     losses = _loss_summary(reference["losses"], case.accumulation)
     peak = max(peaks.values())
     return dict(case_id=ref.case_id, steps=TARGET, epochs=epochs, losses=losses,
@@ -174,8 +179,45 @@ def _profile(root, source, plan, models, ref, ids):
                 tensor_data_sha256=states["A", TARGET]["tensor_data_sha256"])
 
 
+def _pair_checks(rows, expected):
+    state._equal(sorted(rows), sorted(expected), "independent comparisons")
+    for key, step in expected.items():
+        required = dict(step=step, weights_equal=True, optimizer_equal=True, scheduler_equal=True,
+                        all_required_streams_equal=True, diff_weights_bf16_words=0, diff_optimizer_bf16_words=0)
+        state._equal({k: rows[key][k] for k in required}, required, "independent comparison " + key)
+
+
+def _independent_profile(profile, ref, traces):
+    _pair_checks(profile["comparisons"], {"A96-vs-B96": 96, "A128-vs-B128": 128,
+                                         "A128-vs-C128": 128, "B128-vs-C128": 128})
+    _pair_checks(profile["step_vs_final"], {f"{i}128-vs-{i}final": 128 for i in "ABC"})
+    state._equal(profile["optimizer_routes"], dict(ref.optimizer_parameters), "independent routes")
+    pairs = {}
+    for key, steps in (("A-B", [96, 128]), ("A-C", [128]), ("B-C", [128])):
+        n = len(steps) * INTERVAL * ref.accumulation
+        losses = traces[key[-1]]["losses"]
+        require(len(losses) == n, "Unexpected overlap size")
+        pairs[key] = dict(save_steps=steps, samples=n, losses=n, digests=5*n, equal=True,
+                          overlap_losses_sha256=state._signature(losses))
+    state._equal(profile["overlap"], pairs, "independent resume losses")
+
+
+def _crosscheck_record(actual, row):
+    for key in ("epoch", "step", "rng", "model_sha256", "tensor_data_sha256", "checkpoint_id"):
+        state._equal(actual[key], row[key], f"Independent state mismatch in {key}")
+    state._equal(actual["resume_source"], row["resume_source_checkpoint_id"], "independent parent")
+    state._equal(actual["scheduler_count"], row["step"] + 1, "independent clock")
+
+
 def _independent(root):
+    require(digest(root / "independent/review_qg8.py") ==
+            "912f0d034bdc6315db1f385e2068a772af288849fb093a4b50fb0b22e2d51473",
+            "Unexpected independent reviewer")
     other = load(root / "independent/full.json")
+    require(other["reviewer_device"] == "cpu" and set(other["profiles"]) == {"R1", "R2"},
+            "Independent review must cover both profiles")
+    state._equal(other["pins"], dict(criteria=CRITERIA, plan=PLAN, qg7_manifest=QG7,
+                                     runner=digest(root / "longrun.py")), "independent source pins")
     require(other["schema"] == "independent-sd35-qg8-long.v1" and other["head"] == HEAD
             and other["tree"] == TREE and other["partial"] is False and other["long_training_passed"] is True
             and other["qualification_mutated"] is False, "Missing independent review")
@@ -190,7 +232,9 @@ def _independent(root):
                   math_calls=24864, paired_overlapping_saves=8, duplicate_step_vs_final=6, losses=672,
                   intervals_rechecked=12, microbatches_covered_by_resume=288, evidence_files=246)
     state._equal({k: other["totals"][k] for k in counts}, counts, "independent experiment totals")
-    return counts
+    require(len(files) == counts["evidence_files"] and other["inventory_sha256"] == state._signature(files),
+            "Independent evidence count or digest mismatch")
+    return counts, other["profiles"]
 
 
 def _verdict(profiles, quality):
@@ -213,9 +257,10 @@ def review(root, archive):
 
     source = _prior(archive)
     plan, models = _protocol(root, source)
-    counts = _independent(root)
+    counts, independent = _independent(root)
     ids = set()
-    profiles = {ref.profile: _profile(root, source, plan, models, ref, ids) for ref in (R1, R2)}
+    profiles = {ref.profile: _profile(root, source, plan, models, ref, ids, independent[ref.profile])
+                for ref in (R1, R2)}
     require(len(ids) == 20, "Incomplete checkpoint set")
     adapters = {p: root / "long" / p / "A" / f"sd35-{p.lower()}.safetensors" for p in profiles}
     quality = review_quality(root / "quality", adapters, source / "data/four/1_smoke")
