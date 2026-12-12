@@ -161,7 +161,8 @@ def load_tests(loader, tests, pattern):
         suite = unittest.TestLoader().loadTestsFromTestCase(Actual)
         result = results.run_recorded_suite(suite)
         record = runner.result_record(result, result.discovered_ids)
-        self.assertTrue(runner.strict_host_success(record))
+        self.assertTrue(results.closed_result(record, allow_skips=True))
+        self.assertFalse(runner.strict_host_success(record))  # synthetic ID has no CPU owner
         self.assertEqual(len(record["skipped"]), 1)
         self.assertEqual(len(record["passed_ids"]), 1)
         self.assertEqual(record["started_ids"], record["discovered_ids"])

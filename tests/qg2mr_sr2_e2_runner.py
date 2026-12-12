@@ -15,6 +15,7 @@ import sys
 import unittest
 
 from tests import qg2mr_sr2_e2_test_results as results
+from tests.qg2mr_sr2_e2_deferred import DEFERRED
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
@@ -140,8 +141,8 @@ def result_record(result: results.StrictIdentityResult, ids: list[str]) -> dict:
 
 
 def strict_host_success(record: dict) -> bool:
-    # Skip accounting only here; authorization/Runtime ownership is Fix C.
     return (results.closed_result(record, allow_skips=True)
+            and all(DEFERRED.get(ident) == reason for ident, reason in record["skipped"])
             and type(record.get("loaded_cpu")) is list
             and not record["loaded_cpu"])
 
@@ -320,9 +321,31 @@ def run_cpu(selection: str, *, discover_only: bool) -> int:
     return 0
 
 
+def run_inherited_cpu() -> int:
+    """Run the exact Host deferrals, independently of the two R2 suites."""
+    verify_pinned_cpu()
+    ids = sorted(DEFERRED)
+    if len(ids) != 70:
+        raise PartitionError("Unreviewed Host deferral inventory")
+    sys.path.insert(0, str(TESTS_DIR))
+    suite = unittest.TestLoader().loadTestsFromNames(ids)
+    if test_ids(suite) != ids:
+        raise PartitionError("Inherited CPU discovery identity drift")
+    for module in {i.split(".")[0] for i in ids}:
+        if Path(sys.modules[module].__file__).resolve() != TESTS_DIR / (module + ".py"):
+            raise PartitionError(f"Unexpected inherited CPU source: {module}")
+    result = results.run_recorded_suite(suite)
+    record = result_record(result, ids)
+    print("DTS_E2_INHERITED_CPU_RESULT_JSON " + json.dumps(record), flush=True)
+    if not strict_cpu_success(record, ids) or record["passed_ids"] != ids:
+        return 1
+    print("E2 inherited CPU: 70/70 actual PASS; zero skips", flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("host", "r2-cpu"))
+    parser.add_argument("mode", choices=("host", "r2-cpu", "inherited-cpu"))
     parser.add_argument("--suite", choices=("helper", "fsr", "all"))
     parser.add_argument("--discover-only", action="store_true")
     args = parser.parse_args(argv)
@@ -332,6 +355,10 @@ def main(argv=None) -> int:
         return run_cpu(args.suite or "all", discover_only=args.discover_only)
     if args.suite is not None:
         parser.error("--suite is only valid with r2-cpu")
+    if args.mode == "inherited-cpu":
+        if args.discover_only:
+            parser.error("inherited-cpu requires actual execution")
+        return run_inherited_cpu()
     suite, ids, selected = discover_host()
     if args.discover_only:
         print(DISCOVERY_MARKER + json.dumps({

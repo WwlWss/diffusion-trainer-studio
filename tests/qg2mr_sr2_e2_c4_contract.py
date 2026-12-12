@@ -138,6 +138,7 @@ def require_integrated_workflow(text):
     cpu = _enabled_job(text, "r2-cpu")
     for command in (
         frozen.CPU_COMMAND + "helper", frozen.CPU_COMMAND + "fsr",
+        "python -m tests.qg2mr_sr2_e2_runner inherited-cpu",
         "python -m tests.qg2mr_sr2_e2_c2_contract partition-parity",
     ):
         if not frozen.actual_command(cpu, command):

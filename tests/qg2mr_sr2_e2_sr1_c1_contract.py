@@ -46,7 +46,8 @@ class ResultBehavior(unittest.TestCase):
         row = record(Mixed)
         self.assertEqual(len(row["passed_ids"]), 1)
         self.assertEqual(len(row["skipped"]), 1)
-        self.assertTrue(runner.strict_host_success(row))
+        self.assertTrue(results.closed_result(row, allow_skips=True))
+        self.assertFalse(runner.strict_host_success(row))  # accounting alone cannot authorize
         self.assertFalse(runner.strict_cpu_success(row, row["ids"]))
 
     def test_a103_actual_no_terminal_and_duplicate_success_rejected(self):

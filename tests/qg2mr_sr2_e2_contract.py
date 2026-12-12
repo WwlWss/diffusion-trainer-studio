@@ -695,6 +695,8 @@ class E2Baselines(unittest.TestCase):
         self.assertIn("main", b4i["push"]["branches"])
         for name in ("qg1b3b-fsr-runner.yml", "qg2b4fsr-sr1-ci.yml"):
             self.assertEqual(events(source(name))["pull_request"], {})
+        from tests.qg2mr_sr2_e2_workflows import require_runtime_owners
+        require_runtime_owners(source(ANIMA), source("qg2b3c-sr1-cpu-runtime.yml"))
         cpu = job_text(source(ANIMA), "parameter-policy-runtime-smoke")
         self.assertIsNotNone(cpu)
         self.assertIn("needs: validate", cpu)
