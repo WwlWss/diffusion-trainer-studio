@@ -122,6 +122,9 @@ def _has_parameter_policy_runtime_capability(target: Path) -> bool:
             "load_parameter_policy_file",
         ),
         target / "train_network.py": (
+            "legacy_admission.verify_before_apply(",
+            "admission_snapshot=admission_snapshot",
+            "admission_intent=admission_intent",
             "finalize_after_prepare",
             'phase="post_resume"',
             'phase="epoch_start"',
@@ -130,6 +133,8 @@ def _has_parameter_policy_runtime_capability(target: Path) -> bool:
         target / "anima_train_network.py": ('return "anima-lora"',),
         target / "anima_train.py": (
             '"anima-finetune"',
+            "admission_snapshot=admission_snapshot",
+            "admission_intent=admission_intent",
             "finalize_after_prepare",
             'phase="post_resume"',
             'phase="epoch_start"',

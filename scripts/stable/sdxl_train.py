@@ -97,6 +97,8 @@ def append_block_lr_to_logs(block_lrs, logs, lr_scheduler, optimizer_type):
 
 
 def train(args):
+    if "experimental_full_bf16_ack" in vars(args):
+        raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
     parameter_policy_requested = bool(
         str(getattr(args, "parameter_policy_config", "") or "").strip()
     )
@@ -106,6 +108,9 @@ def train(args):
         dts_parameter_policy_bridge.preflight_component_runtime_booleans(
             args=args, train_type="sdxl-finetune",
         )
+        from mikazuki import parameter_policy_legacy_admission as legacy_admission
+
+        admission_intent, initial_snapshot = legacy_admission.begin(args, train_type="sdxl-finetune")
     train_util.verify_training_args(
         args,
         parameter_policy_runtime_enabled=parameter_policy_requested,
@@ -113,6 +118,10 @@ def train(args):
     train_util.prepare_dataset_args(args, True)
     sdxl_train_util.verify_sdxl_training_args(args)
     deepspeed_utils.prepare_deepspeed_args(args)
+    if parameter_policy_requested:
+        admission_snapshot = legacy_admission.after_normalization(
+            args, initial_snapshot, admission_intent,
+        )
     setup_logging(args, reset=True)
 
     assert (
@@ -306,6 +315,8 @@ def train(args):
         parameter_policy_session = parameter_policy_bridge.create_parameter_policy_session(
             args=args,
             train_type="sdxl-finetune",
+            admission_snapshot=admission_snapshot,
+            admission_intent=admission_intent,
             roots={
                 "unet": unet,
                 "text_encoder_1": text_encoder1,

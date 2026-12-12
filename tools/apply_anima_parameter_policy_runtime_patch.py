@@ -41,13 +41,43 @@ def patch_train_network(text: str) -> str:
     text = replace_once(
         text,
         """        args_util.verify_training_args(args)\n""",
-        """        if parameter_policy_requested:\n            from library import dts_parameter_policy_bridge\n            dts_parameter_policy_bridge.preflight_component_runtime_booleans(\n                args=args, train_type=parameter_policy_train_type,\n            )\n        args_util.verify_training_args(args)\n""",
-        "NetworkTrainer early Component boolean preflight",
+        """        if "experimental_full_bf16_ack" in vars(args):
+            raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
+        if parameter_policy_requested:
+            from library import dts_parameter_policy_bridge
+            dts_parameter_policy_bridge.preflight_component_runtime_booleans(
+                args=args, train_type=parameter_policy_train_type,
+            )
+            from mikazuki import parameter_policy_legacy_admission as legacy_admission
+            admission_intent, initial_snapshot = legacy_admission.begin(args, train_type=parameter_policy_train_type)
+        args_util.verify_training_args(args)
+""",
+        "NetworkTrainer early Component preflight",
+    )
+    normalized = "        self.assert_extra_args(args, train_dataset_group, val_dataset_group)  # may change some args\n"
+    text = replace_once(
+        text,
+        normalized,
+        normalized + """        if parameter_policy_requested:
+            admission_snapshot = legacy_admission.after_normalization(
+                args, initial_snapshot, admission_intent,
+            )
+""",
+        "NetworkTrainer admission after Anima argument normalization",
+    )
+    apply_network = "        network.apply_to(text_encoder, unet, train_text_encoder, train_unet)\n"
+    text = replace_once(
+        text,
+        apply_network,
+        """        if parameter_policy_requested:
+            legacy_admission.verify_before_apply(args, admission_snapshot, admission_intent)
+""" + apply_network,
+        "NetworkTrainer pre-apply admission check",
     )
     text = replace_once(
         text,
         """        if args.network_weights is not None:\n            # FIXME consider alpha of weights: this assumes that the alpha is not changed\n            info = network.load_weights(args.network_weights)\n            accelerator.print(f\"load network weights from {args.network_weights}: {info}\")\n\n        if args.gradient_checkpointing:\n""",
-        """        if args.network_weights is not None:\n            # FIXME consider alpha of weights: this assumes that the alpha is not changed\n            info = network.load_weights(args.network_weights)\n            accelerator.print(f\"load network weights from {args.network_weights}: {info}\")\n\n        parameter_policy_session = None\n        parameter_policy_bridge = None\n        if parameter_policy_requested:\n            from library import dts_parameter_policy_bridge as parameter_policy_bridge\n\n            parameter_policy_session = parameter_policy_bridge.create_parameter_policy_session(\n                args=args,\n                train_type=parameter_policy_train_type,\n                roots={\"network\": network},\n            )\n            train_unet, train_text_encoder = self.configure_parameter_policy_training(\n                args, parameter_policy_session, text_encoders\n            )\n\n        if args.gradient_checkpointing:\n""",
+        """        if args.network_weights is not None:\n            # FIXME consider alpha of weights: this assumes that the alpha is not changed\n            info = network.load_weights(args.network_weights)\n            accelerator.print(f\"load network weights from {args.network_weights}: {info}\")\n\n        parameter_policy_session = None\n        parameter_policy_bridge = None\n        if parameter_policy_requested:\n            from library import dts_parameter_policy_bridge as parameter_policy_bridge\n\n            parameter_policy_session = parameter_policy_bridge.create_parameter_policy_session(\n                args=args,\n                train_type=parameter_policy_train_type,\n                roots={\"network\": network},\n                admission_snapshot=admission_snapshot,\n                admission_intent=admission_intent,\n            )\n            train_unet, train_text_encoder = self.configure_parameter_policy_training(\n                args, parameter_policy_session, text_encoders\n            )\n\n        if args.gradient_checkpointing:\n""",
         "NetworkTrainer session creation",
     )
     text = replace_once(
@@ -146,8 +176,32 @@ def patch_anima_train(text: str) -> str:
     text = replace_once(
         text,
         """def train(args):\n    args_util.verify_training_args(args)\n""",
-        """def train(args):\n    if str(getattr(args, "parameter_policy_config", "") or "").strip():\n        from library import dts_parameter_policy_bridge\n        dts_parameter_policy_bridge.preflight_component_runtime_booleans(\n            args=args, train_type="anima-finetune",\n        )\n    args_util.verify_training_args(args)\n""",
-        "Anima Full pre-dataset, pre-Qwen early boolean preflight",
+        """def train(args):
+    if "experimental_full_bf16_ack" in vars(args):
+        raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
+    parameter_policy_requested = bool(str(getattr(args, "parameter_policy_config", "") or "").strip())
+    if parameter_policy_requested:
+        from library import dts_parameter_policy_bridge
+        dts_parameter_policy_bridge.preflight_component_runtime_booleans(
+            args=args, train_type="anima-finetune",
+        )
+        from mikazuki import parameter_policy_legacy_admission as legacy_admission
+        admission_intent, initial_snapshot = legacy_admission.begin(args, train_type="anima-finetune")
+    args_util.verify_training_args(args)
+""",
+        "Anima Full pre-dataset, pre-Qwen Component preflight",
+    )
+    cache = "    cache_latents = args.cache_latents\n"
+    text = replace_once(
+        text,
+        cache,
+        """    if parameter_policy_requested:
+        admission_snapshot = legacy_admission.after_normalization(
+            args, initial_snapshot, admission_intent,
+        )
+
+""" + cache,
+        "Anima Full admission after argument normalization",
     )
     has_qwen_patch = "train_qwen3 = bool(getattr(args, \"train_qwen3_text_encoder\", False))" in text
 
@@ -155,7 +209,7 @@ def patch_anima_train(text: str) -> str:
         text = replace_once(
             text,
             """    train_qwen3 = bool(getattr(args, \"train_qwen3_text_encoder\", False))\n    if train_qwen3:\n""",
-            """    parameter_policy_requested = bool(\n        str(getattr(args, \"parameter_policy_config\", \"\") or \"\").strip()\n    )\n    parameter_policy_bridge = None\n    policy_qwen3_train = False\n    train_qwen3 = False\n    if parameter_policy_requested:\n        from library import dts_parameter_policy_bridge as parameter_policy_bridge\n        policy, _policy_hash = parameter_policy_bridge.load_parameter_policy_file(\n            args.parameter_policy_config\n        )\n        policy_qwen3_train = bool(policy[\"components\"].get(\"qwen3\", {\"train\": False}).get(\"train\"))\n\n    target_qwen3 = bool(getattr(args, \"train_qwen3_text_encoder\", False))\n    train_qwen3 = policy_qwen3_train if parameter_policy_requested else target_qwen3\n    if train_qwen3:\n""",
+            """    parameter_policy_bridge = None\n    policy_qwen3_train = False\n    train_qwen3 = False\n    if parameter_policy_requested:\n        from library import dts_parameter_policy_bridge as parameter_policy_bridge\n        policy, _policy_hash = parameter_policy_bridge.load_parameter_policy_file(\n            args.parameter_policy_config\n        )\n        if _policy_hash != initial_snapshot.policy_hash:\n            raise ValueError(\"Anima policy changed before Qwen3 routing.\")\n        policy_qwen3_train = bool(policy[\"components\"].get(\"qwen3\", {\"train\": False}).get(\"train\"))\n\n    target_qwen3 = bool(getattr(args, \"train_qwen3_text_encoder\", False))\n    train_qwen3 = policy_qwen3_train if parameter_policy_requested else target_qwen3\n    if train_qwen3:\n""",
             "Anima Full policy/Qwen preflight",
         )
         text = text.replace(
@@ -179,14 +233,14 @@ def patch_anima_train(text: str) -> str:
         text = replace_once(
             text,
             """    setup_logging(args, reset=True)\n\n    flux_train_utils.log_timestep_sampling_info(args)\n""",
-            """    setup_logging(args, reset=True)\n\n    parameter_policy_requested = bool(\n        str(getattr(args, \"parameter_policy_config\", \"\") or \"\").strip()\n    )\n    parameter_policy_bridge = None\n    policy_qwen3_train = False\n    if parameter_policy_requested:\n        from library import dts_parameter_policy_bridge as parameter_policy_bridge\n        policy, _policy_hash = parameter_policy_bridge.load_parameter_policy_file(\n            args.parameter_policy_config\n        )\n        policy_qwen3_train = bool(policy[\"components\"].get(\"qwen3\", {\"train\": False}).get(\"train\"))\n        if policy_qwen3_train:\n            raise ValueError(\n                \"Parameter Policy requests qwen3 training but train_qwen3_text_encoder target permission is disabled.\"\n            )\n\n    flux_train_utils.log_timestep_sampling_info(args)\n""",
+            """    setup_logging(args, reset=True)\n\n    parameter_policy_bridge = None\n    policy_qwen3_train = False\n    if parameter_policy_requested:\n        from library import dts_parameter_policy_bridge as parameter_policy_bridge\n        policy, _policy_hash = parameter_policy_bridge.load_parameter_policy_file(\n            args.parameter_policy_config\n        )\n        if _policy_hash != initial_snapshot.policy_hash:\n            raise ValueError(\"Anima policy changed before Qwen3 routing.\")\n        policy_qwen3_train = bool(policy[\"components\"].get(\"qwen3\", {\"train\": False}).get(\"train\"))\n        if policy_qwen3_train:\n            raise ValueError(\n                \"Parameter Policy requests qwen3 training but train_qwen3_text_encoder target permission is disabled.\"\n            )\n\n    flux_train_utils.log_timestep_sampling_info(args)\n""",
             "Anima Full base policy preflight",
         )
 
     text = replace_once(
         text,
         """    # Load DiT (MiniTrainDIT + optional LLM Adapter)\n    logger.info(\"Loading Anima DiT...\")\n    dit = anima_utils.load_anima_model(\n        \"cpu\", args.pretrained_model_name_or_path, args.attn_mode, args.split_attn, \"cpu\", dit_weight_dtype=None\n    )\n\n    if args.gradient_checkpointing:\n""",
-        """    # Load DiT (MiniTrainDIT + optional LLM Adapter)\n    logger.info(\"Loading Anima DiT...\")\n    dit = anima_utils.load_anima_model(\n        \"cpu\", args.pretrained_model_name_or_path, args.attn_mode, args.split_attn, \"cpu\", dit_weight_dtype=None\n    )\n\n    parameter_policy_session = None\n    if parameter_policy_requested:\n        roots = {\"dit\": dit}\n        if bool(getattr(args, \"train_qwen3_text_encoder\", False)) and qwen3_text_encoder is not None:\n            roots[\"qwen3\"] = qwen3_text_encoder\n        parameter_policy_session = parameter_policy_bridge.create_parameter_policy_session(\n            args=args, train_type=\"anima-finetune\", roots=roots\n        )\n        train_dit = parameter_policy_session.trains_prefix(\"dit.\")\n        train_qwen3 = parameter_policy_session.trains_component(\"qwen3\")\n        if train_qwen3 != policy_qwen3_train:\n            raise RuntimeError(\"Anima Qwen3 policy preflight disagrees with final runtime routing.\")\n        if train_qwen3 and not bool(getattr(args, \"train_qwen3_text_encoder\", False)):\n            raise ValueError(\"qwen3 Train requires train_qwen3_text_encoder target permission.\")\n        if train_qwen3 and not train_dit:\n            raise ValueError(\"Component-wise Anima v1 does not support Qwen3-only training.\")\n    else:\n        train_dit = args.learning_rate != 0\n\n    if args.gradient_checkpointing:\n""",
+        """    # Load DiT (MiniTrainDIT + optional LLM Adapter)\n    logger.info(\"Loading Anima DiT...\")\n    dit = anima_utils.load_anima_model(\n        \"cpu\", args.pretrained_model_name_or_path, args.attn_mode, args.split_attn, \"cpu\", dit_weight_dtype=None\n    )\n\n    parameter_policy_session = None\n    if parameter_policy_requested:\n        roots = {\"dit\": dit}\n        if bool(getattr(args, \"train_qwen3_text_encoder\", False)) and qwen3_text_encoder is not None:\n            roots[\"qwen3\"] = qwen3_text_encoder\n        parameter_policy_session = parameter_policy_bridge.create_parameter_policy_session(\n            args=args, train_type=\"anima-finetune\", roots=roots,\n            admission_snapshot=admission_snapshot,\n            admission_intent=admission_intent,\n        )\n        train_dit = parameter_policy_session.trains_prefix(\"dit.\")\n        train_qwen3 = parameter_policy_session.trains_component(\"qwen3\")\n        if train_qwen3 != policy_qwen3_train:\n            raise RuntimeError(\"Anima Qwen3 policy preflight disagrees with final runtime routing.\")\n        if train_qwen3 and not bool(getattr(args, \"train_qwen3_text_encoder\", False)):\n            raise ValueError(\"qwen3 Train requires train_qwen3_text_encoder target permission.\")\n        if train_qwen3 and not train_dit:\n            raise ValueError(\"Component-wise Anima v1 does not support Qwen3-only training.\")\n    else:\n        train_dit = args.learning_rate != 0\n\n    if args.gradient_checkpointing:\n""",
         "Anima Full session creation",
     )
     text = replace_once(
@@ -334,6 +388,9 @@ def validate_patch(sd_scripts_dir: Path) -> None:
         sd_scripts_dir / "train_network.py": (
             "parameter_policy_session",
             "preflight_component_runtime_booleans",
+            "legacy_admission.verify_before_apply(",
+            "admission_snapshot=admission_snapshot",
+            "admission_intent=admission_intent",
             "component_lr_logs",
             "finalize_after_prepare",
             "model_metadata",
@@ -346,6 +403,8 @@ def validate_patch(sd_scripts_dir: Path) -> None:
         sd_scripts_dir / "anima_train.py": (
             '"anima-finetune"',
             "preflight_component_runtime_booleans",
+            "admission_snapshot=admission_snapshot",
+            "admission_intent=admission_intent",
             "parameter_policy_session",
             "--parameter_policy_config",
             "_dts_parameter_policy_model_metadata",
