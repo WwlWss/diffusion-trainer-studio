@@ -191,3 +191,46 @@ class TestSD35Order(unittest.TestCase):
             result = run(continuous, 2)
             self.assertEqual(sorted(result), [(2, n) for n in range(4)])
             self.assertEqual(result, run(build(seed), 2))
+
+
+class TestPhysicalSteps(unittest.TestCase):
+    def test_require_every_parameter_clock_and_buffer(self):
+        from types import SimpleNamespace as NS
+        import torch
+        from mikazuki.sd3_full_bf16_state import checked_sd3_step_values
+
+        def verify_bad(owner, field, value):
+            with self.subTest(kind=kind, field=field, value=value):
+                with patch.dict(owner, {field: value}), self.assertRaises(ValueError):
+                    checked_sd3_step_values(state, spec)
+
+        for kind in ("AdamW", "Muon"):
+            adam = kind == "AdamW"
+            spec = NS(profile_name="test", optimizer_type=kind,
+                      groups=[NS(learning_rate=1e-4, parameters=[NS(shape=(2, 3))] * 2)])
+            group = dict(params=[0, 1], lr=1e-4, initial_lr=1e-4)
+            tensor = torch.zeros((2, 3), dtype=torch.bfloat16)
+            if adam:
+                row = dict(step=torch.tensor(1.), exp_avg=tensor, exp_avg_sq=tensor)
+                field = "exp_avg"
+            else:
+                group.update(step=1, use_muon=True)
+                row = dict(momentum_buffer=tensor)
+                field = "momentum_buffer"
+            state = dict(param_groups=[group], state={0: row, 1: row.copy()})
+            self.assertEqual(checked_sd3_step_values(state, spec), [1])
+            verify_bad(state, "state", {0: row})
+            verify_bad(state, "state", {0: row, 1: row, 2: row})
+            verify_bad(group, "params", [0, 0])
+            verify_bad(group, "lr", 1e-5)
+            verify_bad(group, "initial_lr", 1e-5)
+            for value in (None, tensor.float(), tensor.flatten()):
+                verify_bad(row, field, value)
+            if adam:
+                verify_bad(row, "exp_avg_sq", None)
+                for step in (True, None, torch.tensor(1.5), torch.tensor(float("nan")), torch.tensor(2.)):
+                    verify_bad(row, "step", step)
+            else:
+                verify_bad(group, "use_muon", False)
+                for step in (True, 1.0, 0, -1):
+                    verify_bad(group, "step", step)

@@ -1158,7 +1158,7 @@ class ParameterPolicyTrainerSession:
             )
 
         expected_profiles = {
-            spec.profile_name: spec.optimizer_type
+            spec.profile_name: spec
             for spec in self.runtime_spec.optimizers
         }
         if set(children) != set(expected_profiles):
@@ -1167,7 +1167,7 @@ class ParameterPolicyTrainerSession:
             )
 
         profiles: dict[str, dict[str, Any]] = {}
-        for profile_name, optimizer_type in expected_profiles.items():
+        for profile_name, spec in expected_profiles.items():
             child = children.get(profile_name)
             if not isinstance(child, Mapping):
                 raise ParameterPolicyTrainerRuntimeError(
@@ -1178,11 +1178,17 @@ class ParameterPolicyTrainerSession:
                 raise ParameterPolicyTrainerRuntimeError(
                     f"Checkpoint optimizer progress child {profile_name!r} has no state_dict."
                 )
+            if self.train_type == "sd3-lora" and self.execution_contract is not None:
+                from mikazuki.sd3_full_bf16_state import checked_sd3_step_values
+                try:
+                    values = checked_sd3_step_values(child_state, spec)
+                except ValueError as exc:
+                    raise ParameterPolicyTrainerRuntimeError(str(exc)) from exc
+            else:
+                values = sorted(set(_collect_optimizer_step_values(child_state)))
             profiles[profile_name] = {
-                "optimizer_type": optimizer_type,
-                "step_values": sorted(
-                    set(_collect_optimizer_step_values(child_state))
-                ),
+                "optimizer_type": spec.optimizer_type,
+                "step_values": values,
             }
         return profiles
 
