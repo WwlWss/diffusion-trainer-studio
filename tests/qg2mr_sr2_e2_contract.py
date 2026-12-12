@@ -29,6 +29,7 @@ INTEGRATION_BRANCHES = {
     "main", DEV, SR2_DEV, "feature/qg2-sr1-closeout",
     "feature/qg3-sd35-medium-full-bf16",
     "feature/qg5-sd35-repair",
+    "feature/qg6-sd35-stability",
 }
 ANIMA = "anima-qwen3-review.yml"
 E2 = "qg2-mr-sr2-e2-ci-integration.yml"

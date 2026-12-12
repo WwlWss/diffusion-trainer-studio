@@ -4,10 +4,14 @@ on:
   push:
     branches:
       - "feature/qg5-sd35-repair"
+      - "feature/qg6-sd35-stability"
   pull_request:
     paths:
       - ".github/workflows/qg5-sd35-repair.yml"
       - "tests/qg5_*.py"
+      - "tests/qg6_*.py"
+      - "tools/sd35_stability_*.py"
+      - "tools/run_sd35_stability_matrix.py"
       - "tests/test_sd3*.py"
       - "tests/test_parameter_policy*.py"
       - "mikazuki/**"
@@ -53,5 +57,7 @@ jobs:
           python -m pip check
       - name: Check production entry points, SD3 admission and resume
         run: python -B -m unittest -v tests.qg5_entries tests.qg5_sd35 tests.test_sd3_resume_cursor tests.test_sd3_ui_resume tests.test_sd3_full_bf16_scope tests.test_parameter_policy_qg3_sd35
+      - name: Check QG-6 stability plan, physical states, comparisons and SDPA trace
+        run: python -B -m unittest -v tests.qg6_plan tests.qg6_state tests.qg6_metrics tests.qg6_worker
       - name: Check actual blockwise Nesterov values and reloaded state
         run: python -B -m tests.qg5_optimizer --device cpu
