@@ -96,6 +96,7 @@ class TestSD35Order(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "data order"):
             resolve_order_seed(None, self.root)
         accelerator = Accelerator()
+        accelerator.gradient_accumulation_steps = 2
         register_order_hooks(accelerator, group, order)
         accelerator.save_hooks[0]([], [], self.root)
         accelerator.load_hooks[0]([], self.root)
@@ -234,3 +235,93 @@ class TestPhysicalSteps(unittest.TestCase):
                 verify_bad(group, "use_muon", False)
                 for step in (True, 1.0, 0, -1):
                     verify_bad(group, "step", step)
+
+
+class TestActualResume(unittest.TestCase):
+    def test_accelerate_override_cannot_change_r2(self):
+        import os
+        import subprocess
+        import sys
+        code = """
+from accelerate import Accelerator
+from mikazuki.sd3_full_bf16_order import check_accelerator
+acc = Accelerator(cpu=True, gradient_accumulation_steps=2)
+assert acc.gradient_accumulation_steps == 1
+try:
+    check_accelerator(acc, dict(accumulation=2))
+except ValueError as e:
+    assert 'gradient accumulation' in str(e)
+else:
+    raise AssertionError('R2 accepted accumulation 1')
+"""
+        subprocess.run([sys.executable, "-B", "-c", code], check=True,
+                       env=dict(os.environ, ACCELERATE_GRADIENT_ACCUMULATION_STEPS="1"))
+
+    def test_raw_adamw_and_scheduler_files_before_torch_casts(self):
+        from types import SimpleNamespace as NS
+        import torch
+        from mikazuki.parameter_policy_torch import (
+            CompositeOptimizer, CompositeLRScheduler, OptimizerRuntimeEntry, SchedulerRuntimeEntry,
+        )
+        from mikazuki.sd3_full_bf16_state import validate_saved_children
+        param = torch.nn.Parameter(torch.ones(3, 4, dtype=torch.bfloat16))
+        spec = NS(topology_fingerprint="f", optimizers=[NS(profile_name="main", optimizer_type="AdamW",
+                  groups=[NS(learning_rate=1e-4, parameters=[NS(shape=tuple(param.shape))])])])
+        child = torch.optim.AdamW([param], lr=1e-4)
+        opt = CompositeOptimizer(spec, (OptimizerRuntimeEntry("main", "AdamW", "f", child),))
+        sub = torch.optim.lr_scheduler.LambdaLR(child, lambda _: 1.)
+        sch = CompositeLRScheduler(opt, (SchedulerRuntimeEntry(
+            "main", "AdamW", "f", "external", child, sub, "LambdaLR"),))
+        param.grad = torch.ones_like(param)
+        opt.step()
+        sch.step()
+        opt.zero_grad()
+        progress = {"scheduler": {"last_epoch": 1, "step_count": 2}}
+        osd, ssd = opt.state_dict(), sch.state_dict()
+        group = osd["children"]["main"]["state_dict"]["param_groups"][0]
+        row = osd["children"]["main"]["state_dict"]["state"][0]
+        clock = ssd["children"]["main"]["state_dict"]
+        with tempfile.TemporaryDirectory() as tmp:
+            def validate():
+                torch.save(osd, Path(tmp) / "optimizer.bin")
+                torch.save(ssd, Path(tmp) / "scheduler.bin")
+                validate_saved_children(tmp, opt, progress)
+            validate()
+            for target, name, value in (
+                (group, "weight_decay", 2.), (clock, "base_lrs", [0.75]),
+                (clock, "_last_lr", [0.75]), (clock, "last_epoch", True), (clock, "_step_count", 1),
+                (row, "exp_avg", row["exp_avg"].float()),
+                (row, "exp_avg", torch.full_like(param, float("nan"))),
+            ):
+                with self.subTest(field=name), patch.dict(target, {name: value}), self.assertRaises(ValueError):
+                    validate()
+            del clock["_step_count"], clock["last_epoch"]
+            with self.assertRaises(ValueError):
+                validate()
+
+    def test_rng_must_actually_restore(self):
+        import random
+        import numpy as np
+        import torch
+        from types import SimpleNamespace as NS
+        from mikazuki.sd3_full_bf16_state import read_rng_state, verify_restored_rng
+        state = dict(step=0, random_state=random.getstate(), numpy_random_seed=np.random.get_state(),
+                     torch_manual_seed=torch.get_rng_state(), torch_cuda_manual_seed=[])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(torch.cuda, "get_rng_state_all", return_value=[]):
+            with self.assertRaises(ValueError):
+                read_rng_state(tmp)
+            path = Path(tmp) / "random_states_0.pkl"
+            torch.save(dict(state, step=1), path)
+            with self.assertRaises(ValueError):
+                read_rng_state(tmp)
+            torch.save(state, path)
+            expected = read_rng_state(tmp)
+            self.addCleanup(random.setstate, state["random_state"])
+            random.randint(0, 999999)
+            verify_restored_rng(NS(step=0), expected)
+            self.assertEqual(random.getstate(), state["random_state"])
+            with self.assertRaises(ValueError):
+                verify_restored_rng(NS(step=1), expected)
+            with torch.random.fork_rng(devices=[]), self.assertRaises(ValueError):
+                torch.rand(1)
+                verify_restored_rng(NS(step=0), expected)

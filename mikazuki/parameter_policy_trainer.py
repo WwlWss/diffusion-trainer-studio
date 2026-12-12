@@ -1599,9 +1599,16 @@ class ParameterPolicyTrainerSession:
             del models
             self.validate_checkpoint_manifest(input_dir, scheduler=scheduler)
             if self.execution_contract is not None:
-                self._pending_resume_progress = self._load_checkpoint_progress(
-                    input_dir
-                )
+                progress = self._load_checkpoint_progress(input_dir)
+                if self.train_type == "sd3-lora":
+                    from mikazuki.sd3_full_bf16_state import validate_saved_children
+                    try:
+                        validate_saved_children(input_dir, _unwrap_composite_optimizer(optimizer), progress)
+                    except (KeyError, TypeError, ValueError, OSError) as exc:
+                        raise ParameterPolicyTrainerRuntimeError(
+                            f"Invalid SD3 optimizer/scheduler state: {exc}"
+                        ) from exc
+                self._pending_resume_progress = progress
             self.assert_runtime_contract(
                 phase="checkpoint_load",
                 accelerator=accelerator if optimizer is not None else None,

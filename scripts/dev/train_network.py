@@ -721,6 +721,9 @@ class NetworkTrainer:
         # acceleratorを準備する
         logger.info("preparing accelerator")
         accelerator = train_util.prepare_accelerator(args)
+        if sd3_order is not None:
+            from mikazuki.sd3_full_bf16_order import check_accelerator
+            check_accelerator(accelerator, sd3_order)
         is_main_process = accelerator.is_main_process
 
         # mixed precisionに対応した型を用意しておき適宜castする
@@ -1194,7 +1197,12 @@ class NetworkTrainer:
         if sd3_order is not None:
             from mikazuki.sd3_full_bf16_order import register_order_hooks
             register_order_hooks(accelerator, train_dataloader, sd3_order)
+        if sd3_order is not None and args.resume:
+            from mikazuki.sd3_full_bf16_state import read_rng_state, verify_restored_rng
+            expected_rng = read_rng_state(args.resume)
         train_util.resume_from_local_or_hf_if_specified(accelerator, args)
+        if sd3_order is not None and args.resume:
+            verify_restored_rng(accelerator, expected_rng)
         if parameter_policy_session is not None:
             parameter_policy_session.assert_runtime_contract(
                 phase="post_resume",

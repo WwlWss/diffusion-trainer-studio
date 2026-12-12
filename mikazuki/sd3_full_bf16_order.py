@@ -81,9 +81,17 @@ def bind_order(group, *, seed: int, accumulation: int, resume: str | None) -> di
     return contract
 
 
+def check_accelerator(accelerator, contract: dict) -> None:
+    # Accelerate can override the requested value via the process environment.
+    if (accelerator.num_processes != 1
+            or accelerator.gradient_accumulation_steps != contract["accumulation"]):
+        raise ValueError("SD3 Full-BF16 effective process count or gradient accumulation changed.")
+
+
 def register_order_hooks(accelerator, dataloader, contract: dict) -> None:
+    check_accelerator(accelerator, contract)
     check_accumulation(len(dataloader), contract["accumulation"])
-    if len(dataloader) != contract["batches"] or accelerator.num_processes != 1:
+    if len(dataloader) != contract["batches"]:
         raise ValueError("SD3 Full-BF16 prepared dataloader geometry changed.")
 
     def save_hook(models, weights, output_dir):
