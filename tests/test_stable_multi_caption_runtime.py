@@ -1,13 +1,14 @@
 import json
+import multiprocessing
 import os
 import pickle
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts.stable.library.multi_caption import CaptionProcessingOptions, MultiCaptionResolver, _cleanup_index
-from scripts.stable.library.train_util import BaseDataset
 
 
 class Info:
@@ -21,6 +22,12 @@ def write_policy(root, policy):
     path = Path(root) / "policy.json"
     path.write_text(json.dumps(policy, ensure_ascii=False), encoding="utf-8")
     return path
+
+
+def check_worker_caption(resolver, image):
+    result = resolver.choose(image_path=str(image))
+    if result.caption != "tags" or resolver._conn_pid != os.getpid():
+        raise AssertionError("Worker must own its SQLite connection on its first sample")
 
 
 class StableMultiCaptionResolverTests(unittest.TestCase):
@@ -174,6 +181,8 @@ class StableMultiCaptionResolverTests(unittest.TestCase):
             self.assertEqual(resolved.caption, "first\nsecond")
 
     def test_processing_adapter_is_mutable_like_sd_scripts_subset(self):
+        from scripts.stable.library.train_util import BaseDataset
+
         dataset = object.__new__(BaseDataset)
         dataset.current_epoch = 1
         dataset.current_step = 1
@@ -210,6 +219,22 @@ class StableMultiCaptionResolverTests(unittest.TestCase):
             self.assertEqual(resolver.choose(image_path=str(image)).caption, "tags")
             restored = pickle.loads(pickle.dumps(resolver))
             self.assertEqual(restored.choose(image_path=str(image)).caption, "tags")
+
+            # Exercise a real DataLoader-style handoff. Fork inherits a warm
+            # cache on Linux, while spawn serializes the resolver on Windows.
+            ctx = multiprocessing.get_context("fork" if hasattr(os, "fork") else "spawn")
+            worker = ctx.Process(target=check_worker_caption, args=(resolver, image))
+            worker.start()
+            try:
+                worker.join(30)
+                self.assertEqual(worker.exitcode, 0)
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(5)
+                worker.close()
+            self.assertEqual(resolver._conn_pid, os.getpid())
+            self.assertEqual(resolver.choose(image_path=str(image)).caption, "tags")
 
     def test_validation_clone_is_deterministic_per_image(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,9 +282,21 @@ class StableMultiCaptionResolverTests(unittest.TestCase):
             resolver = MultiCaptionResolver.from_file(str(write_policy(tmp, policy)), [Info(image)])
             self.assertEqual(resolver.choose(image_path=str(image)).caption, "tags")
             original_connection = resolver._conn
-            with patch("scripts.stable.library.multi_caption.os.getpid", return_value=os.getpid() + 1000):
+            child_pid = os.getpid() + 1000
+            with patch("scripts.stable.library.multi_caption.os.getpid", return_value=child_pid):
+                # The first sample in the child is already in the in-memory cache.
                 self.assertEqual(resolver.choose(image_path=str(image)).caption, "tags")
                 self.assertIsNot(resolver._conn, original_connection)
+                self.assertEqual(resolver._conn_pid, child_pid)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    original_connection.execute("SELECT 1")
+
+                child_connection = resolver._conn
+                queries = []
+                child_connection.set_trace_callback(queries.append)
+                self.assertEqual(resolver.choose(image_path=str(image)).caption, "tags")
+                self.assertIs(resolver._conn, child_connection)
+                self.assertEqual(queries, [])
 
 
 if __name__ == "__main__":
