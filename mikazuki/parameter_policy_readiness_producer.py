@@ -139,9 +139,9 @@ def classify_component_full_bf16_readiness(
 ) -> ExecutionReadiness | None:
     """Construct host-only readiness from first-party facts, not caller claims.
 
-    None means the Full-BF16 feature is strictly inactive.  The result's
-    can_start is *advisory*: Preview/Start/Trainer do not consume it yet and
-    real Torch dtype/device/optimizer/Checkpoint checks remain separate.
+    None means the Full-BF16 feature is strictly inactive. The admission
+    adapter consumes diagnostics. Real Torch dtype, device, optimizer and
+    checkpoint checks remain separate.
     require_assets=True raises until an actual asset validator is connected;
     it never silently pretends that model/encoder assets were inspected.
     """
@@ -149,6 +149,19 @@ def classify_component_full_bf16_readiness(
         raise ValueError("Component Full-BF16 readiness needs an Effective Config mapping.")
     if type(require_assets) is not bool:
         raise ValueError("Component Full-BF16 require_assets must be boolean.")
+
+    normalized_backend = str(train_type or "").strip().lower()
+    if "sd3_reproducible" in effective_config:
+        from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
+
+        errors = sd3_reproducible_blockers(
+            effective_config, train_type=normalized_backend, component=True,
+        )
+        if errors:
+            return evaluate_execution_readiness(
+                capability="known_incompatible",
+                hard_errors=(_issue("runtime.sd3_reproducible.invalid", " ".join(errors), "QG7"),),
+            )
 
     # The stock trainer treats every quoted nonempty boolean string as True.
     # A malformed full_bf16 value MUST NOT be converted to inactive mode.
@@ -178,7 +191,6 @@ def classify_component_full_bf16_readiness(
     # The explicit argument names exclude any Worker-supplied claimed
     # capability, severity bucket, evidence tier, or can_start permission.
     canonical = validate_parameter_policy(canonical_policy)
-    normalized_backend = str(train_type or "").strip().lower()
     if normalized_backend not in PARAMETER_POLICY_RUNTIME_TRAIN_TYPES:
         return evaluate_execution_readiness(
             capability="not_implemented",
@@ -397,7 +409,32 @@ def classify_component_full_bf16_readiness(
         canonical_policy=canonical,
         effective_config=effective_config,
     )
-    if coverage.covered:
+    if normalized_backend == "sd3-lora":
+        if effective_config.get("sd3_reproducible") is True and not coverage.covered:
+            return evaluate_execution_readiness(
+                capability="known_incompatible",
+                hard_errors=(_issue(
+                    "runtime.sd3_reproducible.outside_scope",
+                    "SD3.5 reproducible mode requires the single-process R1 or R2 configuration.",
+                    "QG7",
+                ),),
+            )
+        if coverage.covered:
+            warnings.append(_issue(
+                "qualification.variant.identity_unverified",
+                f"SD3.5 reference shape {coverage.case_id} matched. Asset digests, "
+                "checkpoint lineage and independent review remain unverified. "
+                "MATH attention may increase memory and training time.",
+                "QG7",
+            ))
+        else:
+            warnings.append(_issue(
+                "qualification.variant.outside_scope",
+                "SD3.5 default attention has shown numerical drift across repeated runs. "
+                "Only explicit reproducible mode has a reference case for exact reproduction.",
+                "QG7",
+            ))
+    elif coverage.covered:
         warnings.append(_issue(
             "qualification.variant.identity_unverified",
             f"D1 reference shape {coverage.case_id} matched, but this Host "

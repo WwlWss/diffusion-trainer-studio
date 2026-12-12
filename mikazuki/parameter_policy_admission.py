@@ -367,8 +367,8 @@ def assess_component_training_admission(
 
     Preview/Export NEVER consume a positive acknowledgement as authorization.
     Start/Direct may only become an experimental HOST candidate with explicit
-    strict True. QG-2 must still implement trustworthy opt-in transport and
-    run real launch-time assets, dtype, root, optimizer and checkpoint guards.
+    strict True. Launch-time asset, dtype, root, optimizer and checkpoint
+    guards still apply.
     """
     if type(purpose) is not str or purpose not in _PURPOSES:
         raise ValueError("Unknown Component admission purpose.")
@@ -428,7 +428,9 @@ def assess_component_training_admission(
     # Revalidate Policy to pin the existing D1 compatibility exception to
     # the actual referenced optimizers, not arbitrary user-supplied rows.
     canonical = validate_parameter_policy(canonical_policy)
-    if _original_d1_compatibility(canonical, backend):
+    # Both SD3 modes stay experimental. Neither a reference case ID nor
+    # an offline qualification report authorizes a job without consent.
+    if backend != "sd3-lora" and _original_d1_compatibility(canonical, backend):
         return ComponentAdmission(
             status="legacy_approved", purpose=purpose, readiness=readiness,
             runtime_blockers=(), warnings=warnings,
@@ -436,8 +438,6 @@ def assess_component_training_admission(
         )
 
     # No evidence/missing-evidence/ID mismatch can grant a new legacy pass.
-    # An otherwise audited configuration may become a host-only candidate
-    # after the actual Start/Direct UI/CLI capture is wired and reviewed.
     if purpose in {"start", "direct_trainer"} and experimental_ack is True:
         return ComponentAdmission(
             status="experimental_host_candidate",

@@ -1,4 +1,4 @@
-"""Host-only D1 stock-LoRA *reference-shape* coverage, not CUDA proof.
+"""Host-only reference shapes for D1 stock LoRA and SD3.5 Component LoRA.
 
 The D1 physical cases bind actual model SHA, input-policy identity, clean
 exact HEAD and true Save -> new-process Resume. Those cannot be verified by
@@ -171,7 +171,7 @@ def match_full_bf16_evidence_coverage(
     canonical_policy: Mapping[str, Any],
     effective_config: Mapping[str, Any],
 ) -> EvidenceCoverage:
-    """Compare visible shape to D1 stock SD1/SDXL reference cases.
+    """Compare visible shape to backend-specific reference cases.
 
     A successful match says *shape resembles D1*, not that D1's real model
     SHA, assets, exact HEAD, optimizer state or checkpoint lineage were
@@ -180,6 +180,15 @@ def match_full_bf16_evidence_coverage(
     """
     reasons: list[str] = []
     backend = str(train_type or "").strip().lower()
+    if isinstance(effective_config, Mapping) and effective_config.get("sd3_reproducible", False) is not False:
+        if backend != "sd3-lora" or not isinstance(canonical_policy, Mapping):
+            return EvidenceCoverage(False, None, ("execution.sd3_reproducible_outside_scope",))
+        from mikazuki.sd35_reproducible_qualification import match_sd35_reproducible_reference
+
+        case = match_sd35_reproducible_reference(canonical_policy, effective_config)
+        if case is None:
+            return EvidenceCoverage(False, None, ("sd35.reference_mismatch",))
+        return EvidenceCoverage(True, case.case_id, ())
     if backend not in _D1_CORE_COMPONENTS:
         return EvidenceCoverage(False, None, ("backend.outside_d1_scope",))
 
