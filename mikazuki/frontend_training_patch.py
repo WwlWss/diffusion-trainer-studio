@@ -170,15 +170,30 @@ def patch_training_layout_js(content: str) -> str:
         "history effective preview",
     )
 
-    # The checkbox communicates the per-run consent requirement. Keep
-    # unrelated runtime blockers visible as errors, including mixed lists.
+    # Only expose actionable consent to the checkbox, disabled prop and
+    # Start handler. Use the effective preview (including custom TOML), not
+    # an earlier switch value. Other blockers must stay visible and binding.
+    content = _replace_once(
+        content,
+        'const __trainingRequest=',
+        'const __ackForPreview=R=>{const A=R.admission,B=R.runtime_blockers;'
+        'return R.runtime_ready===!1&&R.effective_config&&R.effective_config.full_bf16===!0'
+        '&&A&&A.status==="ack_required"&&A.requires_experimental_ack===!0'
+        '&&Array.isArray(A.runtime_blockers)&&A.runtime_blockers.length===1'
+        '&&Array.isArray(B)&&B.length===1&&typeof B[0]==="string"&&B[0]===A.runtime_blockers[0]?A:null};'
+        'const __trainingRequest=',
+        "match effective per-run consent and exclude extra blockers",
+    )
+    content = _replace_once(
+        content,
+        '__admission.value=R.admission||null',
+        '__admission.value=__ackForPreview(R)',
+        "share the actionable preview",
+    )
     content = _replace_once(
         content,
         '["Component runtime is not ready."])}else',
-        '["Component runtime is not ready."]);'
-        'if(R.admission&&R.admission.status=="ack_required"&&R.admission.requires_experimental_ack===!0'
-        '&&Array.isArray(R.admission.runtime_blockers)&&R.admission.runtime_blockers.length===1'
-        '&&d.value.length===1&&d.value[0]===R.admission.runtime_blockers[0])d.value=[]}else',
+        '["Component runtime is not ready."]);if(__admission.value)d.value=[]}else',
         "show pending consent separately from config errors",
     )
     # Keep exactly one Vue block in both v-if branches. A plain VNode paired
@@ -189,7 +204,7 @@ def patch_training_layout_js(content: str) -> str:
         'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",'
     )
     consent = (
-        '__isComponentMode()&&a.value.full_bf16===!0&&__admission.value&&'
+        '__isComponentMode()&&__admission.value&&'
         '__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0'
         '?(openBlock(),createElementBlock("label",{key:"experimental-bf16",'
         'style:{display:"flex",alignItems:"center",gap:"8px",margin:"0 20px 10px",lineHeight:"1.4"}},['

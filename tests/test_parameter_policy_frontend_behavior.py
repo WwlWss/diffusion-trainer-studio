@@ -168,7 +168,12 @@ if ("fallback_optimizer_profile" in a.value.parameter_policy_components.base) {
         self.assertIn('?(openBlock(),createElementBlock("label",{key:"experimental-bf16"', self.patched)
         self.assertIn('target.checked},null,8,["checked"])', self.patched)
         self.assertIn('unref(v)("start_train")),1)]),_:1},8,["disabled"])', self.patched)
-        self.assertIn('d.value.length===1&&d.value[0]===R.admission.runtime_blockers[0]', self.patched)
+        self.assertIn('__admission.value=__ackForPreview(R)', self.patched)
+        self.assertIn('if(__admission.value)d.value=[]', self.patched)
+        self.assertNotIn('a.value.full_bf16===!0&&__admission.value', self.patched)
+        start = self.patched.index("const __ackForPreview=")
+        end = self.patched.index("const __trainingRequest=", start)
+        consent_helper = self.patched[start:end]
         self.assertIn("__experimentalFullBf16Ack=ref(!1)", self.patched)
         self.assertIn("__experimentalFullBf16Ack.value=!1", self.patched)
         self.assertIn("__admission.value.requires_experimental_ack===!0", self.patched)
@@ -186,7 +191,12 @@ if ("fallback_optimizer_profile" in a.value.parameter_policy_components.base) {
   let __policyBootstrapPending = {{value: false}};
   let __runtimeReady = {{value: false}};
   let __experimentalFullBf16Ack = {{value: true}};
-  let __admission = {{value: {{status: "ack_required", requires_experimental_ack: true}}}};
+  {consent_helper}
+  const preview = {{
+    effective_config: {{full_bf16:true}}, runtime_ready:false, runtime_blockers:["confirm"],
+    admission: {{status:"ack_required", requires_experimental_ack:true, runtime_blockers:["confirm"]}}
+  }};
+  let __admission = {{value: null}};
   let __isComponentMode = () => true;
   let T = () => ({{full_bf16: true}});
   let sessionStorage = {{setItem: () => {{}}}};
@@ -194,6 +204,18 @@ if ("fallback_optimizer_profile" in a.value.parameter_policy_components.base) {
   let v = () => "networkError";
   let O;
   {self.start_handler};
+  for (const change of [
+    {{runtime_blockers:["confirm", "multiple GPUs"]}},
+    {{runtime_blockers:["unrelated"]}}, {{runtime_blockers:[]}},
+    {{effective_config:{{full_bf16:false}}}}, {{effective_config:null}}, {{admission:null}}
+  ]) {{
+    __admission.value = __ackForPreview({{...preview, ...change}});
+    if (__admission.value) throw new Error("ineligible preview offered consent");
+    await O();
+    if (sent.length) throw new Error("consent overrode another blocker");
+  }}
+  a.value.full_bf16 = false; // custom TOML makes the effective value true
+  __admission.value = __ackForPreview(preview);
   await O();
   if (sent.length !== 1 || sent[0].body.experimental_full_bf16_ack !== true) {{
     throw new Error("single Start did not carry the explicit acknowledgement");

@@ -102,6 +102,8 @@ def rehydrate_trainer_config(
     state yields an equivalent trainer configuration.
     """
     config = deepcopy(effective_config)
+    if "experimental_full_bf16_ack" in config:
+        raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
 
     parameter_policy_path = config.pop("parameter_policy_config", None)
     if parameter_policy_path:
@@ -180,10 +182,13 @@ def rehydrate_trainer_config(
             if type(config.get(field)) in (int, float):
                 config[field] = str(config[field])
         # For an imported Full-BF16 run, absent store_true flags mean no
-        # disk cache. The GUI's new-job defaults would change that contract.
+        # optional features. The GUI's new-job defaults would enable them.
         if config.get("full_bf16") is True:
-            config.setdefault("cache_latents_to_disk", False)
-            config.setdefault("cache_text_encoder_outputs_to_disk", False)
+            for field in (
+                "cache_latents_to_disk", "cache_text_encoder_outputs_to_disk",
+                "fp8_base", "gradient_checkpointing", "enable_bucket",
+            ):
+                config.setdefault(field, False)
             config.setdefault("save_precision", "bf16")
         # Existing/legacy trainer TOML contains one or both raw duration flags.
         # Rehydrate a single semantic UI target. Historical sd-scripts gives

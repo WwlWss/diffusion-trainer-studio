@@ -246,8 +246,12 @@ class Sd3UiResumeTests(unittest.TestCase):
         gui = rehydrate_trainer_config(raw, "sd3-lora")
         for name in ("learning_rate", "unet_lr", "text_encoder_lr"):
             self.assertEqual(gui[name], str(raw[name]))
-        for name in ("cache_latents_to_disk", "cache_text_encoder_outputs_to_disk"):
+        for name in ("cache_latents_to_disk", "cache_text_encoder_outputs_to_disk",
+                     "fp8_base", "gradient_checkpointing", "enable_bucket"):
             self.assertIs(gui[name], False)
+            self.assertIs(rehydrate_trainer_config({**raw, name: True}, "sd3-lora")[name], True)
+        with self.assertRaisesRegex(ValueError, "per-run"):
+            rehydrate_trainer_config(dict(raw, experimental_full_bf16_ack=True), "sd3-lora")
         self.assertEqual(gui["save_precision"], "bf16")
         self.assertNotIn("experimental_full_bf16_ack", gui)
         explicit = dict(raw, cache_latents_to_disk=True, cache_text_encoder_outputs_to_disk=True,
