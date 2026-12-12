@@ -1,7 +1,6 @@
 """CPU regression checks for two synthetic GPU matrix optimizer paths."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,8 +21,7 @@ class BaselineOptimizerTests(unittest.TestCase):
         a = matrix._optimizer_spec("sgd", "SGDNesterov8bit", first, lr=0.002)
         b = matrix._optimizer_spec("sgd", "SGDNesterov8bit", second, lr=0.009)
         spec = replace(a, groups=a.groups + b.groups)
-        dependency = SimpleNamespace(optim=SimpleNamespace(SGD8bit=SGD8bit))
-        with patch.object(runtime, "_import_dependency", return_value=dependency):
+        with patch.object(runtime, "_resolve_sgd_nesterov_8bit", return_value=SGD8bit):
             child = runtime.build_child_optimizer(spec)
         self.assertEqual(child.defaults["lr"], 0.002)
         self.assertEqual([g["lr"] for g in child.param_groups], [0.002, 0.009])

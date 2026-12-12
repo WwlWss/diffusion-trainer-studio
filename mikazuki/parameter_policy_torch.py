@@ -106,7 +106,7 @@ def _build_sgd_nesterov(
     requested_nesterov = kwargs.pop("nesterov", True)
     if requested_nesterov is not True:
         raise ParameterPolicyTorchRuntimeError(
-            f"Optimizer Profile {spec.profile_name!r} is SGDNesterov but explicitly "
+            f"Optimizer Profile {spec.profile_name!r} is {spec.optimizer_type} but explicitly "
             "sets nesterov=False."
         )
     kwargs.setdefault("momentum", 0.9)
@@ -119,6 +119,23 @@ def _build_sgd_nesterov(
         nesterov=True,
         **kwargs,
     )
+
+
+def _resolve_sgd_nesterov_8bit(spec: OptimizerInstanceSpec):
+    module = _import_dependency(
+        "bitsandbytes",
+        profile_name=spec.profile_name,
+        optimizer_type=spec.optimizer_type,
+    )
+    if getattr(module, "__version__", None) != "0.46.0":
+        raise ParameterPolicyTorchRuntimeError(
+            f"SGDNesterov8bit for Profile {spec.profile_name!r} requires "
+            "bitsandbytes==0.46.0 for its blockwise momentum state."
+        )
+    # The pinned provider accepts nesterov=True but runs ordinary momentum.
+    from mikazuki.sgd_nesterov_8bit import SGDNesterov8bit
+
+    return SGDNesterov8bit
 
 
 def _build_bitsandbytes_optimizer(spec: OptimizerInstanceSpec):
@@ -176,19 +193,7 @@ def build_child_optimizer(spec: OptimizerInstanceSpec) -> torch.optim.Optimizer:
         )
 
     if optimizer_type == "SGDNesterov8bit":
-        module = _import_dependency(
-            "bitsandbytes",
-            profile_name=spec.profile_name,
-            optimizer_type=optimizer_type,
-        )
-        optim = getattr(module, "optim", None)
-        optimizer_class = getattr(optim, "SGD8bit", None) if optim is not None else None
-        if optimizer_class is None:
-            raise ParameterPolicyTorchRuntimeError(
-                f"Installed bitsandbytes does not provide SGD8bit for "
-                f"Profile {spec.profile_name!r}."
-            )
-        return _build_sgd_nesterov(spec, optimizer_class=optimizer_class)
+        return _build_sgd_nesterov(spec, optimizer_class=_resolve_sgd_nesterov_8bit(spec))
 
     if optimizer_type in {
         "AdamW8bit",
@@ -472,6 +477,8 @@ class CompositeOptimizer(torch.optim.Optimizer):
                     f"CompositeOptimizer child {entry.profile_name!r} state_dict "
                     "must be a mapping."
                 )
+            if entry.optimizer_type == "SGDNesterov8bit":
+                entry.optimizer.validate_nesterov_checkpoint(child_state)
             validated_payloads.append((entry, child_state))
 
         # All composite-level metadata is validated before mutating any child.
