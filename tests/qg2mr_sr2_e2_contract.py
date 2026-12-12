@@ -25,7 +25,10 @@ WF = ROOT / ".github/workflows"
 MARKER = "QG2-MR-SR2-E2 CI INTEGRATION CONTRACT ABSENT"
 DEV = "feature/qualification-gate-qg1b3-qg2-admission-red"
 SR2_DEV = "feature/qg2-mr-fsr-pr69-sr2b-ci-deps-red"
-INTEGRATION_BRANCHES = {"main", DEV, SR2_DEV, "feature/qg2-sr1-closeout"}
+INTEGRATION_BRANCHES = {
+    "main", DEV, SR2_DEV, "feature/qg2-sr1-closeout",
+    "feature/qg3-sd35-medium-full-bf16",
+}
 ANIMA = "anima-qwen3-review.yml"
 E2 = "qg2-mr-sr2-e2-ci-integration.yml"
 SR2 = "qg2-mr-fsr-pr69-sr2b-ci-deps-red.yml"
