@@ -259,6 +259,8 @@ def require_live(name, text):
     data = workflow(text)
     if name != ANIMA and data.get("permissions") != {"contents": "read"}:
         raise AssertionError(f"Expected read-only workflow permissions: {name}")
+    if set(data["on"]["push"]) != {"branches", "paths"}:
+        raise AssertionError(f"Push filters changed: {name}")
     if not set(LIVE_JOBS[name]) <= set(data["jobs"]):
         raise AssertionError(f"Required job removed: {name}")
     for key in LIVE_JOBS[name]:
@@ -314,7 +316,7 @@ class LifecycleBehavior(unittest.TestCase):
     def test_c3105_e2_watches_all_original_qg_workflow_contracts(self):
         ev = frozen.events(source(E2))
         required = E2_INPUTS | frozen.R2_INPUTS | c2.EXTRA_INPUTS
-        self.assertEqual(set(ev["push"]["branches"]), {"main", frozen.DEV, frozen.SR2_DEV})
+        self.assertEqual(set(ev["push"]["branches"]), frozen.INTEGRATION_BRANCHES)
         self.assertEqual(set(ev["push"]["paths"]), set(ev["pull_request"]["paths"]))
         for event in ("push", "pull_request"):
             self.assertFalse(frozen.covers(ev[event], required), event)

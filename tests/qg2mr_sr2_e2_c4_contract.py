@@ -123,7 +123,8 @@ def require_integrated_workflow(text):
     required = (frozen.R2_INPUTS | c2.EXTRA_INPUTS | c3.E2_INPUTS
                 | {"tests/qg2mr_sr2_e2_c4_contract.py",
                    "docs/qualification-gate-qg2-mr-sr2-e2-c4-permanent-green.md"})
-    if (set(ev["push"]["branches"]) != {"main", frozen.DEV, frozen.SR2_DEV}
+    if (set(ev["push"]) != {"branches", "paths"}
+            or set(ev["push"]["branches"]) != frozen.INTEGRATION_BRANCHES
             or set(ev["push"]["paths"]) != set(ev["pull_request"]["paths"])
             or set(ev["pull_request"]) != {"paths"}
             or ev.get("workflow_dispatch") != {}):

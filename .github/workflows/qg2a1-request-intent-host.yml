@@ -6,6 +6,15 @@ on:
       - main
       - "feature/qualification-gate-qg1b3-qg2-admission-red"
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/optimizer_profiles.py"
+      - "mikazuki/parameter_policy_editor.py"
+      - "mikazuki/parameter_policy_evidence_coverage.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_matrix.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/parameter_policy_readiness_producer.py"
+      - "mikazuki/parameter_policy_runtime_bools.py"
       - ".github/workflows/qg2a1-request-intent-host.yml"
       - "docs/qualification-gate-qg2a1-request-intent-contract.md"
       - "tests/test_parameter_policy_qg2a1_request_red.py"
@@ -26,6 +35,15 @@ on:
       - "tests/test_parameter_policy_qg1b_trusted_producer.py"
   pull_request:
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/optimizer_profiles.py"
+      - "mikazuki/parameter_policy_editor.py"
+      - "mikazuki/parameter_policy_evidence_coverage.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_matrix.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/parameter_policy_readiness_producer.py"
+      - "mikazuki/parameter_policy_runtime_bools.py"
       - ".github/workflows/qg2a1-request-intent-host.yml"
       - "docs/qualification-gate-qg2a1-request-intent-contract.md"
       - "tests/test_parameter_policy_qg2a1_request_red.py"

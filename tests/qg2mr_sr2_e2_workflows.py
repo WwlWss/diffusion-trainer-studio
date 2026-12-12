@@ -57,7 +57,7 @@ def require_runtime_owners(anima_text, late_text):
     if (anima.get("needs") != "validate" or step.get("env", {}).get("CUDA_VISIBLE_DEVICES") != ""
             or step.get("shell", "bash") != "bash"):
         raise AssertionError("Inactive Anima CPU runtime")
-    command = step["run"].replace(chr(92) + "\n", " ").strip()
+    command = step["run"].replace("\\\n", " ").strip()
     tokens = shlex.split(command)
     if ("\n" in command or tokens[:3] != ["python", "-m", "unittest"]
             or tokens[-1:] != ["-v"] or any(not t.startswith("tests.") for t in tokens[3:-1])
@@ -77,7 +77,12 @@ def require_runtime_owners(anima_text, late_text):
         "result = unittest.TextTestRunner(verbosity=2).run(suite)",
     ]
     calls = [ast.unparse(node) for node in statements if isinstance(node, (ast.Import, ast.Assign))]
-    if calls != [ast.unparse(ast.parse(item)) for item in required]:
+    if (calls != [ast.unparse(ast.parse(item)) for item in required]
+            or [type(s) for s in statements] != [
+                ast.Import, ast.Assign, ast.Assign, ast.If, ast.Assign, ast.If, ast.Expr
+            ]
+            or any(not any(isinstance(child, ast.Raise) for child in s.body)
+                   for s in statements if isinstance(s, ast.If))):
         raise AssertionError("Late Session CPU suite is not loaded and executed directly")
 
 

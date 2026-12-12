@@ -6,6 +6,13 @@ on:
       - main
       - "feature/qualification-gate-qg1b3-qg2-admission-red"
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/optimizer_profiles.py"
+      - "mikazuki/parameter_policy_evidence_coverage.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/parameter_policy_readiness_producer.py"
+      - "mikazuki/parameter_policy_runtime_bools.py"
       - ".github/workflows/qg2b3a-policy-snapshot-host.yml"
       - "docs/qualification-gate-qg2b3a-policy-snapshot-tests-only-red.md"
       - "tests/test_parameter_policy_qg2b3a_snapshot_red.py"
@@ -22,6 +29,13 @@ on:
       - "mikazuki/training_launcher.py"
   pull_request:
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/optimizer_profiles.py"
+      - "mikazuki/parameter_policy_evidence_coverage.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/parameter_policy_readiness_producer.py"
+      - "mikazuki/parameter_policy_runtime_bools.py"
       - ".github/workflows/qg2b3a-policy-snapshot-host.yml"
       - "docs/qualification-gate-qg2b3a-policy-snapshot-tests-only-red.md"
       - "tests/test_parameter_policy_qg2b3a_snapshot_red.py"

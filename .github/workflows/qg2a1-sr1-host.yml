@@ -6,6 +6,15 @@ on:
       - main
       - "feature/qualification-gate-qg1b3-qg2-admission-red"
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/parameter_policy.py"
+      - "mikazuki/parameter_policy_admission.py"
+      - "mikazuki/parameter_policy_editor.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_matrix.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/training_gui_args.py"
+      - "mikazuki/training_rehydrate.py"
       - ".github/workflows/qg2a1-sr1-host.yml"
       - "docs/qualification-gate-qg2a1-sr1-review-repair-contract.md"
       - "tests/test_parameter_policy_qg2a1_sr1.py"
@@ -20,6 +29,15 @@ on:
       - "tests/test_parameter_policy_qg2a1_request_red.py"
   pull_request:
     paths:
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/parameter_policy.py"
+      - "mikazuki/parameter_policy_admission.py"
+      - "mikazuki/parameter_policy_editor.py"
+      - "mikazuki/parameter_policy_execution.py"
+      - "mikazuki/parameter_policy_matrix.py"
+      - "mikazuki/parameter_policy_readiness.py"
+      - "mikazuki/training_gui_args.py"
+      - "mikazuki/training_rehydrate.py"
       - ".github/workflows/qg2a1-sr1-host.yml"
       - "docs/qualification-gate-qg2a1-sr1-review-repair-contract.md"
       - "tests/test_parameter_policy_qg2a1_sr1.py"
