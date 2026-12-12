@@ -110,8 +110,12 @@ def _build_sgd_nesterov(
             "sets nesterov=False."
         )
     kwargs.setdefault("momentum", 0.9)
+    groups = _parameter_groups(spec)
+    if spec.optimizer_type == "SGDNesterov8bit":
+        # bitsandbytes requires a default even when every group owns its LR.
+        kwargs["lr"] = groups[0]["lr"]
     return optimizer_class(
-        _parameter_groups(spec),
+        groups,
         nesterov=True,
         **kwargs,
     )

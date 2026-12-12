@@ -26,6 +26,7 @@ on:
       - "mikazuki/training_validation.py"
       - "mikazuki/utils/train_utils.py"
       - "tests/qg2mr_sr2_e2_closeout.py"
+      - "tests/qg2_gpu_baseline_cpu.py"
       - "tests/qg2mr_sr2_e2_sr1_c1_contract.py"
       - "tests/qg2mr_sr2_e2_sr1_c2_contract.py"
       - "tests/qg2mr_sr2_e2_sr1_contract.py"
@@ -138,6 +139,7 @@ on:
       - "mikazuki/training_validation.py"
       - "mikazuki/utils/train_utils.py"
       - "tests/qg2mr_sr2_e2_closeout.py"
+      - "tests/qg2_gpu_baseline_cpu.py"
       - "tests/qg2mr_sr2_e2_sr1_c1_contract.py"
       - "tests/qg2mr_sr2_e2_sr1_c2_contract.py"
       - "tests/qg2mr_sr2_e2_sr1_contract.py"
@@ -342,5 +344,7 @@ jobs:
         run: python -m tests.qg2mr_sr2_e2_runner r2-cpu --suite fsr
       - name: Run all 70 reviewed Host deferrals on CPU
         run: python -m tests.qg2mr_sr2_e2_runner inherited-cpu
+      - name: Check SGD8bit group rates and ScheduleFree update detection on CPU
+        run: python -m unittest -v tests.qg2_gpu_baseline_cpu
       - name: Compare full original discovery with both actual partitions in pinned CPU environment
         run: python -m tests.qg2mr_sr2_e2_c2_contract partition-parity

@@ -250,7 +250,7 @@ def _runtime_spec(types: list[str]):
     return spec, parameters
 
 
-def _one_step(types: list[str], precision: str) -> dict:
+def _run_optimizer_case(types: list[str], precision: str) -> dict:
     spec, parameters = _runtime_spec(types)
     optimizer = build_parameter_policy_optimizer(spec)
     before = [parameter.detach().clone() for parameter in parameters]
@@ -268,21 +268,25 @@ def _one_step(types: list[str], precision: str) -> dict:
         raise ValueError(f"unknown precision {precision!r}")
 
     optimizer.train()
-    optimizer.zero_grad(set_to_none=True)
-    with torch.autocast(
-        device_type="cuda",
-        dtype=dtype,
-        enabled=precision in {"fp16", "bf16"},
-    ):
-        loss = sum((parameter @ parameter.transpose(0, 1)).square().mean() for parameter in parameters)
+    # schedulefree 1.4 defaults to a silent SGD phase for RAdam. Use
+    # the same window as the CPU smoke, retaining the actual update check.
+    steps = 8 if "RAdamScheduleFree" in types else 1
+    for _ in range(steps):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(
+            device_type="cuda",
+            dtype=dtype,
+            enabled=precision in {"fp16", "bf16"},
+        ):
+            loss = sum((parameter @ parameter.transpose(0, 1)).square().mean() for parameter in parameters)
 
-    if scaler is not None:
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
-    else:
-        loss.backward()
-        optimizer.step()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
 
     torch.cuda.synchronize()
     changed = [not torch.equal(old, parameter.detach()) for old, parameter in zip(before, parameters)]
@@ -304,6 +308,7 @@ def _one_step(types: list[str], precision: str) -> dict:
     return {
         "loss": float(loss.detach().float().cpu()),
         "resume_loss": float(resume_loss.detach().float().cpu()),
+        "steps_before_reload": steps,
         "profiles": len(types),
         "state_children": sorted(state["children"]),
     }
@@ -556,7 +561,7 @@ def main() -> int:
             elif name == "runtime:sd3-clip-pair-prepare":
                 row["details"] = _sd3_clip_pair_prepare()
             else:
-                row["details"] = _one_step(optimizer_types, precision)
+                row["details"] = _run_optimizer_case(optimizer_types, precision)
             row["status"] = "pass"
         except Exception as exc:
             failed = True

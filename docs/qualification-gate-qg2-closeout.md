@@ -36,6 +36,7 @@ python -m pip check
 python -m tests.qg2mr_sr2_e2_runner r2-cpu --suite helper
 python -m tests.qg2mr_sr2_e2_runner r2-cpu --suite fsr
 python -m tests.qg2mr_sr2_e2_runner inherited-cpu
+python -m unittest -v tests.qg2_gpu_baseline_cpu
 python -m tests.qg2mr_sr2_e2_c2_contract partition-parity
 ```
 
@@ -48,8 +49,17 @@ python -m tests.qg2mr_sr2_e2_c2_contract partition-parity
 3. 在最终候选上复查已安装环境的七入口 CLI 49 项、预览、导出、Start、直接 Trainer 与 Standard 回归。一次确认只用于当前任务，不能写入配置或覆盖资产、参数归属、精度及恢复检查。旧提交的 CLI 日志只提供历史基线。
 4. 按[现有 R2 计划](qg2-mr-r2-2-sr1-b-fsr-sr1-b-green.md)独立复审共享 GPU 工具，在具备条件的主机手动执行共享 8 项、14 阶段回归及单独的基线矩阵。保留原始失败记录，使用新的输出目录。CPU 检查不授予 CUDA 资格。
 
+### 追加的两项 GPU 基线修复
+
+在 `900ab4e` 上，共享回归通过 8 项 14 阶段，独立合成基线通过 18/20。两个失败都在优化器路径上，复现后单独处理。E2 额外执行三个 CPU 回归，独立于上述 935 个发现项。
+
+- `SGDNesterov8bit` 的构造函数要求显式默认学习率。传入首组学习率，每组仍使用自己的路由值。CPU 以严格的构造签名检查两组学习率，实际 bitsandbytes 由 CUDA 基线验证。
+- `RAdamScheduleFree` 在 schedulefree 1.4 的默认静默期内允许权重不动。沿用 CPU 测试的八步窗口，仍检查全部权重变化并重新加载优化器状态。无更新的模拟优化器必须失败。其他基线保持一步检查。
+
+修复后的候选需要重新通过双平台 CI、七入口检查、共享 8 项 14 阶段和独立 20/20 CUDA 基线。合成张量的通过记录不授予 SD3 后端资格。
+
 ## 3. 合并决策与范围终点
 
 将上述结果、未解决的评审意见、分支保护和必需检查状态列入合并评审。确认依赖顺序 #67 → #68 → #69，变基或更改合并目标后重新核对受影响的候选和检查。全部满足并获得合并授权后再执行。合并后核验 main 的实际触发与结果。
 
-本轮不修改训练实现、资格表、Checkpoint 格式或手动 GPU 工作流。没有新的可复现阻断问题时，完成上述验收即停止扩展 QG-2。更多优化器、独立签名服务和 SD3 真 Full-BF16 分别跟踪。下一项产品开发是 QG-3 的 SD3.5 Medium 普通 Trainer 审查，QG-4 再做实际训练与恢复。
+除上述优化器构造修复外，训练实现、资格表、Checkpoint 格式和手动 GPU 工作流保持不变。没有新的可复现阻断问题时，完成上述验收即停止扩展 QG-2。更多优化器、独立签名服务和 SD3 真 Full-BF16 分别跟踪。下一项产品开发是 QG-3 的 SD3.5 Medium 普通 Trainer 审查，QG-4 再做实际训练与恢复。
