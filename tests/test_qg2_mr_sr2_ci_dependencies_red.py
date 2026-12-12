@@ -32,6 +32,7 @@ DIRECT_MODULES = frozenset({
     "mikazuki/parameter_policy_matrix.py",
     "mikazuki/parameter_policy_readiness.py",
     "mikazuki/parameter_policy_runtime_bools.py",
+    "mikazuki/sd3_full_bf16_scope.py",
 })
 
 
@@ -136,6 +137,8 @@ class QG2MRFSRPR69SR2BBaselines(unittest.TestCase):
     def test_srb901_actual_producer_direct_imports_are_present(self):
         imported = _producer_import_paths()
         self.assertEqual(imported, set(DIRECT_MODULES))
+        for workflow in (ORIGINAL, SR1):
+            _assert_dependency_covered(self, workflow, "mikazuki/sd3_full_bf16_scope.py")
 
     def test_srb902_original_keeps_existing_event_matrix(self):
         source = _workflow_text(ORIGINAL)

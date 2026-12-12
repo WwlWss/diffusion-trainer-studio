@@ -295,25 +295,21 @@ def classify_component_full_bf16_readiness(
     # Source-audited production Host path is intentionally narrower than
     # registered baseline Component trainers.  An unreviewed true Full-BF16
     # backend is held for implementation audit regardless of release rows.
-    sd3_errors = []
-    if normalized_backend == "sd3-lora":
-        from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_config_blockers
+    if normalized_backend not in _AUDITED_BACKENDS:
+        # Other backends stay held. SD3 has exactly two scoped exceptions.
+        errors = [
+            "This backend true Full-BF16 Component execution contract has "
+            "not completed a source/optimizer-ownership audit."
+        ]
+        if normalized_backend == "sd3-lora":
+            from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_config_blockers
 
-        sd3_errors = sd3_full_bf16_config_blockers(canonical, effective_config)
-    if normalized_backend not in _AUDITED_BACKENDS and (
-        normalized_backend != "sd3-lora" or sd3_errors
-    ):
-        hard.append(_issue(
-            "capability.backend.audit_required",
-            "; ".join(sd3_errors) if sd3_errors else (
-                "This backend true Full-BF16 Component execution contract has "
-                "not completed a source/optimizer-ownership audit."
-            ),
-            "E03",
-        ))
-        capability_status = _combine_capability(
-            capability_status, "experimental_candidate"
-        )
+            errors = sd3_full_bf16_config_blockers(canonical, effective_config)
+        if errors:
+            hard.append(_issue("capability.backend.audit_required", "; ".join(errors), "E03"))
+            capability_status = _combine_capability(
+                capability_status, "experimental_candidate"
+            )
 
     referenced_types: set[str] = set()
     referenced_profiles_by_type: dict[str, list[str]] = {}
