@@ -33,6 +33,7 @@ INTEGRATION_BRANCHES = {
     "feature/qg7-sd35-reproducible",
     "feature/qg8-sd35-long-run",
     "feature/moss-krea2-standard",
+    "feature/diffsynth-environment",
 }
 ANIMA = "anima-qwen3-review.yml"
 E2 = "qg2-mr-sr2-e2-ci-integration.yml"

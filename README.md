@@ -70,6 +70,24 @@ The repository keeps the pinned prebuilt frontend distribution clean and injects
 
 ## Installation
 
+> [!IMPORTANT]
+> **Installing only `requirements.txt` will not enable MOSS-Image or Krea 2 training.**
+> Use the platform installer below for the WebUI and built-in trainers. The four experimental MOSS-Image and Krea 2 pages also need a separate DiffSynth environment. Their PyTorch and Transformers versions differ from the WebUI versions. Keep the environments separate.
+
+### Choose your installation
+
+Run one command from the repository root after cloning. The optional worker needs [uv](https://docs.astral.sh/uv/getting-started/installation/) with `--torch-backend` support, CPython 3.11, a driver compatible with CUDA 12.8 and a GPU with native BF16 support.
+
+| Platform | WebUI and built-in trainers | Include DiffSynth |
+| --- | --- | --- |
+| Windows | `.\install.ps1` | `.\install.ps1 -WithDiffSynth` |
+| Windows, mainland China | `.\install-cn.ps1` | `.\install-cn.ps1 -WithDiffSynth` |
+| Linux | `bash install.bash` | `bash install.bash --with-diffsynth` |
+
+**Already installed the WebUI?** Run `python tools/install_diffsynth.py` from the repository root to add or update just the worker in `.venv-diffsynth`. Use `python3` if that is the Python command on your system. The installer reads the [runtime lock](requirements-diffsynth.lock) and [CUDA pins](requirements-diffsynth-cu128.lock). Keep `requirements-diffsynth.txt` out of the WebUI environment.
+
+Open a MOSS-Image or Krea 2 page and select **重新检测** (Check again) to see the worker versions and CUDA/BF16 status. Weights are supplied separately. Check the [model and VRAM requirements](docs/moss-krea2.md) before training.
+
 ### Requirements
 
 - Python 3.11 is the currently tested and recommended version for v2.0.0
@@ -90,34 +108,12 @@ git submodule sync --recursive
 git submodule update --init --recursive
 ```
 
-### Windows
+### Start the WebUI
 
-For the normal installation path:
-
-```powershell
-.\install.ps1
-```
-
-For the existing China-optimized installation path:
-
-```powershell
-.\install-cn.ps1
-```
-
-Then start the UI with:
-
-```powershell
-.\run_gui.ps1
-```
-
-### Linux
-
-Run:
-
-```bash
-bash install.bash
-bash run_gui.sh
-```
+| Platform | Command |
+| --- | --- |
+| Windows | `.\run_gui.ps1` |
+| Linux | `bash run_gui.sh` |
 
 ### Docker
 

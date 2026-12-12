@@ -68,6 +68,24 @@ Anima 的 2.9B 模型、Block Swap、Qwen3 联合训练等额外说明见 [ANIMA
 
 ## 安装
 
+> [!IMPORTANT]
+> **只安装 `requirements.txt` 无法启用 MOSS-Image 或 Krea 2 训练。**
+> 请使用下方安装脚本配置 WebUI 和内置训练器。MOSS-Image 与 Krea 2 的四个实验性训练页面还需要独立的 DiffSynth 环境。两个环境使用不同版本的 PyTorch 和 Transformers，请勿混装。
+
+### 选择安装方式
+
+克隆仓库后，在项目根目录按需选择一条命令。选装 DiffSynth 需要支持 `--torch-backend` 的 [uv](https://docs.astral.sh/uv/getting-started/installation/)、CPython 3.11、兼容 CUDA 12.8 的驱动和原生支持 BF16 的 GPU。
+
+| 平台 | WebUI 和内置训练器 | 同时安装 DiffSynth |
+| --- | --- | --- |
+| Windows | `.\install.ps1` | `.\install.ps1 -WithDiffSynth` |
+| Windows 国内加速 | `.\install-cn.ps1` | `.\install-cn.ps1 -WithDiffSynth` |
+| Linux | `bash install.bash` | `bash install.bash --with-diffsynth` |
+
+**已经装好 WebUI？** 在项目根目录运行 `python tools/install_diffsynth.py` 即可单独补装或更新 `.venv-diffsynth`。Linux 可按实际情况使用 `python3`。安装器会读取[运行时锁文件](requirements-diffsynth.lock)和 [CUDA 版本锁文件](requirements-diffsynth-cu128.lock)。请勿在 WebUI 的 `venv` 中安装 `requirements-diffsynth.txt`。
+
+进入任意 MOSS-Image 或 Krea 2 训练页面，点击 **重新检测** 查看版本、CUDA 和 BF16 状态。模型权重需单独准备，训练前请先查看[模型文件与显存要求](docs/moss-krea2.md)。
+
 ### 必要环境
 
 - Python 3.11 是 v2.0.0 当前 CI 实际测试并推荐的版本
@@ -88,32 +106,12 @@ git submodule sync --recursive
 git submodule update --init --recursive
 ```
 
-### Windows
+### 启动 WebUI
 
-普通安装路径：
-
-```powershell
-.\install.ps1
-```
-
-中国大陆优化安装路径：
-
-```powershell
-.\install-cn.ps1
-```
-
-安装完成后启动 GUI：
-
-```powershell
-.\run_gui.ps1
-```
-
-### Linux
-
-```bash
-bash install.bash
-bash run_gui.sh
-```
+| 平台 | 命令 |
+| --- | --- |
+| Windows | `.\run_gui.ps1` |
+| Linux | `bash run_gui.sh` |
 
 ### Docker
 

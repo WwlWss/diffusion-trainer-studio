@@ -20,13 +20,30 @@ MOSS-Image LoRA 默认在 CPU 运行冻结的文本编码器，可减少显存�
 
 ## 安装可选引擎
 
-先按主项目说明安装 WebUI，并准备 [uv](https://docs.astral.sh/uv/)、支持 CUDA 12.8 的驱动和原生 BF16 显卡。从仓库根目录运行以下命令。
+**仅安装 `requirements.txt` 无法启动这四个训练任务。** 请准备支持 `--torch-backend` 的 [uv](https://docs.astral.sh/uv/getting-started/installation/)、CPython 3.11、支持 CUDA 12.8 的驱动和原生 BF16 显卡。当前锁定环境覆盖 Windows 和 Linux x86-64。首次安装 WebUI 可直接运行 `.\install.ps1 -WithDiffSynth`、`.\install-cn.ps1 -WithDiffSynth` 或 `bash install.bash --with-diffsynth`。
+
+已有 WebUI 时，直接在仓库根目录运行以下命令补装或更新独立引擎。
 
 ```text
 python tools/install_diffsynth.py
 ```
 
 脚本在 `.venv-diffsynth` 建立独立的 Python 3.11 环境，下载 CUDA 版 PyTorch 及 [固定版 DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio/tree/7d490db324a7da7a4d166bdb03fa50d3e4abf7a6)，检查依赖并显示 GPU 是否支持 BF16。无需在 WebUI 自身环境安装这些包。已有匹配环境可在启动 WebUI 前把环境变量 `DTS_DIFFSYNTH_PYTHON` 设为其 python 可执行文件的绝对路径。该项不能通过训练表单或 TOML 设置。
+
+### 在 WebUI 检查
+
+打开上述任意训练页面，右侧会显示环境状态。点击 **重新检测** 可在安装或更新后立即复查。四个页面共享最近 60 秒的结果。检查运行在独立进程中，首次导入 PyTorch 可能较慢。预览和导出无需等待检测完成。
+
+- **未安装 / 版本不匹配**。先确认 WebUI 是否指定了 `DTS_DIFFSYNTH_PYTHON`。安装器只管理项目内的 `.venv-diffsynth`。如使用外部解释器，请在该环境中核对版本或取消覆盖后重启 WebUI。
+- **CUDA 不可用 / 不支持 BF16**。检查驱动和默认可见的显卡。选择其他训练 GPU 后，仍以启动时的实际检查为准。
+- **检测失败**。在仓库根目录运行 `.\.venv-diffsynth\Scripts\python.exe -I -X utf8 scripts/diffsynth_train.py --check`。Linux 将解释器替换为 `.venv-diffsynth/bin/python`。使用外部解释器时请改用其路径。
+- **环境可用**。已核对锁定版本、依赖导入、CUDA 与原生 BF16。权重、分词器、数据集和剩余显存需另行核对。环境检查不会下载模型。
+
+### 维护锁文件
+
+[直接依赖](../requirements-diffsynth.txt)记录解析输入。[公共锁文件](../requirements-diffsynth.lock)包含 Python 3.11 运行时的直接与间接依赖，CPU CI 共用这组版本。[CUDA 锁文件](../requirements-diffsynth-cu128.lock)引用公共锁文件，另行指定 PyTorch 的 `+cu128` 构建与 Linux 专用 CUDA 库。安装器以 `--no-deps` 安装明确列出的运行包，随后执行 `uv pip check` 和独立环境检查。锁文件固定包版本和 DiffSynth 源码提交，不包含构建工具链或安装包哈希。
+
+升级时在两个平台分别用 `uv pip compile --python-version 3.11 --torch-backend cu128 requirements-diffsynth.txt` 解析完整依赖，另用 `--torch-backend cpu` 核对 CPU 差异。同步更新两份锁文件，保留平台标记，运行双平台 CPU 测试并用支持 BF16 的 GPU 验证。请勿把 WebUI 主环境的 `pip freeze` 写入这些文件。
 
 ## 选择完整本地模型
 

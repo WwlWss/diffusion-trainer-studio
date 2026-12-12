@@ -2,10 +2,16 @@
 set -e
 
 script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+cd "$script_dir" || exit 1
 create_venv=true
+with_diffsynth=false
 
 while [ -n "$1" ]; do
     case "$1" in
+        --with-diffsynth)
+            with_diffsynth=true
+            shift
+            ;;
         --disable-venv)
             create_venv=false
             shift
@@ -43,6 +49,11 @@ else
     check_python_version python
 fi
 
+if $with_diffsynth && ! command -v uv >/dev/null 2>&1; then
+    echo "DiffSynth requires uv. Install uv or omit --with-diffsynth to install only the main environment." >&2
+    exit 1
+fi
+
 echo "Installing torch & xformers..."
 
 cuda_version=$(nvidia-smi | grep -oiP 'CUDA Version: \K[\d\.]+' || true)
@@ -78,10 +89,20 @@ fi
 
 echo "Installing deps..."
 
-cd "$script_dir" || exit 1
 python -m pip install --upgrade -r requirements.txt
 
 echo "Checking dependency consistency..."
 python -m pip check
+
+if $with_diffsynth; then
+    echo "Installing the separate .venv-diffsynth environment for MOSS-Image and Krea 2..."
+    if ! python "$script_dir/tools/install_diffsynth.py"; then
+        echo "DiffSynth installation failed. The main environment is installed. Retry with python tools/install_diffsynth.py" >&2
+        exit 1
+    fi
+else
+    echo "The default installer sets up the main environment only. MOSS-Image and Krea 2 also require DiffSynth."
+    echo "Use bash install.bash --with-diffsynth on a fresh install or run python tools/install_diffsynth.py to add it now."
+fi
 
 echo "Install completed"

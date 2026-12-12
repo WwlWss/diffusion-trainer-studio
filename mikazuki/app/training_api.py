@@ -62,6 +62,14 @@ router.routes[:] = [
 ]
 
 
+@router.get("/diffsynth/status")
+def diffsynth_status(refresh: bool = False) -> APIResponseSuccess:
+    # A synchronous FastAPI route runs the isolated probe off the event loop.
+    from mikazuki.diffsynth_environment import environment_status
+
+    return APIResponseSuccess(data=environment_status(refresh=refresh))
+
+
 def _decode_training_admission_request(
     body: bytes,
     *,
