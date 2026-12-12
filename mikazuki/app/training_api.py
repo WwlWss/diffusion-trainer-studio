@@ -97,6 +97,8 @@ def _decode_training_admission_request(
         return None, dict(payload), RequestAdmissionIntent()
 
     raw_config = payload["config"]
+    if "sd3_reproducible" in payload:
+        raise ValueError("sd3_reproducible belongs inside the training config.")
     if {"experimental_full_bf16_ack", "admission_intent", "admission"}.intersection(raw_config):
         raise ValueError(
             "Admission controls are API-owned and cannot be supplied as Trainer config."
@@ -318,12 +320,13 @@ async def rehydrate_training_config(request: Request):
                 raise ValueError("Training bundle 缺少 toml 文本。")
             sidecars = _validated_bundle_sidecars(bundle.get("sidecars", {}))
             effective = toml.loads(toml_text)
+        gui_state = rehydrate_trainer_config(effective, str(page_type), sidecars=sidecars)
+        if sidecars is not None:
             # Import is the one place where unpacking a portable bundle is an
             # explicit user action. Materialize only validated DTS-owned
             # content-addressed paths so generated prompt sidecars are portable
             # too; Preview remains side-effect free.
             materialize_sidecars(sidecars)
-        gui_state = rehydrate_trainer_config(effective, str(page_type), sidecars=sidecars)
     except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
         return APIResponseFail(message=str(exc), data={"stage": "rehydrate"})
     return APIResponseSuccess(message="rehydrate ready", data={"gui_state": gui_state})

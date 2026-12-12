@@ -9,13 +9,38 @@ from pathlib import Path
 
 from mikazuki.multi_caption_config import rehydrate_multi_caption_policy
 from mikazuki.parameter_policy import validate_parameter_policy
+from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
 from mikazuki.training_gui_args import (
     PRODIGY_TYPES,
     _arg_key,
     _as_bool,
     _items,
     _network_arg_items,
+    parse_ui_custom_params,
 )
+
+
+def checked_sd3_overrides(config: dict, custom: dict) -> dict:
+    """Keep UI controls unambiguous before applying the final TOML overlay."""
+    nested = config.get("__ui_custom_overrides", {})
+    if not isinstance(nested, dict):
+        raise ValueError("__ui_custom_overrides must be a mapping.")
+    for source in (config, custom, nested):
+        if "experimental_full_bf16_ack" in source:
+            raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
+        if type(source.get("sd3_reproducible", False)) is not bool:
+            raise ValueError("sd3_reproducible must be a boolean.")
+        # The Trainer flattens TOML tables into its argparse namespace. A
+        # section must not turn on either control behind the preview's back.
+        for name, section in source.items():
+            if source is config and name == "__ui_custom_overrides":
+                continue
+            if isinstance(section, dict):
+                if "experimental_full_bf16_ack" in section:
+                    raise ValueError("experimental_full_bf16_ack is a per-run confirmation, forbidden in TOML.")
+                if "sd3_reproducible" in section:
+                    raise ValueError("sd3_reproducible must be a top-level boolean.")
+    return custom or nested
 
 
 def _extract_arg(args: list[str], key: str) -> tuple[object | None, list[str]]:
@@ -102,10 +127,13 @@ def rehydrate_trainer_config(
     state yields an equivalent trainer configuration.
     """
     config = deepcopy(effective_config)
-    if "experimental_full_bf16_ack" in config:
-        raise ValueError("experimental_full_bf16_ack is a per-run confirmation and cannot be imported.")
-
+    overrides = checked_sd3_overrides(config, parse_ui_custom_params(config.get("ui_custom_params")))
     parameter_policy_path = config.pop("parameter_policy_config", None)
+    blockers = sd3_reproducible_blockers(
+        {**config, **overrides}, train_type=page_train_type, component=bool(parameter_policy_path),
+    )
+    if blockers:
+        raise ValueError(blockers[0])
     if parameter_policy_path:
         path_key = str(parameter_policy_path)
         sidecar_content = (sidecars or {}).get(path_key)
@@ -184,6 +212,8 @@ def rehydrate_trainer_config(
         # For an imported Full-BF16 run, absent store_true flags mean no
         # optional features. The GUI's new-job defaults would enable them.
         if config.get("full_bf16") is True:
+            if parameter_policy_path:
+                config.setdefault("sd3_reproducible", False)
             for field in (
                 "cache_latents_to_disk", "cache_text_encoder_outputs_to_disk",
                 "fp8_base", "gradient_checkpointing", "enable_bucket",

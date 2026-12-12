@@ -79,7 +79,9 @@ def patch_training_layout_js(content: str) -> str:
     content = _replace_once(
         content,
         'T=()=>{let _=a.value;w.forEach(g=>{_&&_.hasOwnProperty(g)&&_[g]!=null&&(_[g]=_[g].map(N=>N||""))});let m=n.value(_);return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m}',
-        '__resolveGuiState=_=>{let R=clone(_);w.forEach(g=>{R&&R.hasOwnProperty(g)&&R[g]!=null&&(R[g]=R[g].map(N=>N||""))});let m=n.value(R);return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m},T=()=>__resolveGuiState(a.value)',
+        '__resolveGuiState=_=>{let R=clone(_);w.forEach(g=>{R&&R.hasOwnProperty(g)&&R[g]!=null&&(R[g]=R[g].map(N=>N||""))});let m=n.value(R);'
+        'if(_&&"sd3_reproducible" in _)m.sd3_reproducible=_.sd3_reproducible;'
+        'return w.forEach(g=>{m.hasOwnProperty(g)&&m[g].length==0&&delete m[g]}),m},T=()=>__resolveGuiState(a.value)',
         "pure raw gui normalization",
     )
 
@@ -184,10 +186,51 @@ def patch_training_layout_js(content: str) -> str:
         'const __trainingRequest=',
         "match effective per-run consent and exclude extra blockers",
     )
+    # A mismatched resume checkpoint can fail preview before admission, so
+    # let users correct the mode using current form values plus custom TOML.
+    # The pinned TomlParse returns undefined on incomplete input.
+    content = _replace_once(
+        content,
+        ',__hasPolicyState=()=>',
+        ',__sd3Effective=ref(null),__sd3Custom=()=>{const V=a.value&&a.value.ui_custom_params;'
+        'if(!V)return {};try{return TomlParse(V)||null}catch(_){return null}},'
+        '__sd3Mode=computed(()=>{if(t!=="sd3-lora"||!__isComponentMode())return null;'
+        'const U=__sd3Custom(),E=__sd3Effective.value||{...a.value,...U};'
+        'return E.full_bf16===!0?{checked:E.sd3_reproducible===!0,'
+        'locked:!U||"sd3_reproducible" in U}:null}),'
+        '__syncSd3Reproducible=()=>{const G=a.value;if(!G||G.sd3_reproducible!==!0)return;'
+        'const U=__sd3Custom();if(t!=="sd3-lora"||!__isComponentMode()'
+        '||U&&("sd3_reproducible" in U||(U.full_bf16??G.full_bf16)!==!0))'
+        'delete G.sd3_reproducible},__hasPolicyState=()=>',
+        "derive the SD3 mode separately from per-run consent",
+    )
+    content = _replace_once(
+        content,
+        'const __generation=++__previewGeneration.value;__admission.value=null;',
+        'const __generation=++__previewGeneration.value;__admission.value=null;__sd3Effective.value=null;',
+        "invalidate the old SD3 preview",
+    )
+    # A stale opt-in must not silently reactivate on a later mode edit.
+    content = _replace_once(
+        content,
+        'watch(a,()=>{__experimentalFullBf16Ack.value=!1,__refreshPreview()}',
+        'watch(a,()=>{__experimentalFullBf16Ack.value=!1,__syncSd3Reproducible(),__refreshPreview()}',
+        "reset inapplicable SD3 reproducible mode",
+    )
+    content = _replace_once(
+        content,
+        'let m=Pc?clone(_):findChangedDataBySchema(_,n.value);',
+        'let m=Pc?clone(_):findChangedDataBySchema(_,n.value);'
+        'if(t==="sd3-lora"&&a.value){'
+        'if(!("ui_custom_params" in m)){const U=__sd3Custom();'
+        'if(U&&"sd3_reproducible" in U){delete U.sd3_reproducible;m.ui_custom_params=stringify(U)}}'
+        'if(!("sd3_reproducible" in m))delete a.value.sd3_reproducible}',
+        "presets cannot inherit an earlier SD3 reproducible opt-in",
+    )
     content = _replace_once(
         content,
         '__admission.value=R.admission||null',
-        '__admission.value=__ackForPreview(R)',
+        '__sd3Effective.value=R.effective_config||null,__admission.value=__ackForPreview(R)',
         "share the actionable preview",
     )
     content = _replace_once(
@@ -203,6 +246,17 @@ def patch_training_layout_js(content: str) -> str:
         'createVNode(k,{span:12,style:{"padding-left":"0"}},{default:withCtx(()=>['
         'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",'
     )
+    reproducible = (
+        '__sd3Mode.value'
+        '?(openBlock(),createElementBlock("label",{key:"sd3-reproducible",'
+        'style:{display:"flex",alignItems:"center",gap:"8px",margin:"0 20px 10px",lineHeight:"1.4"}},['
+        'createBaseVNode("input",{type:"checkbox",checked:__sd3Mode.value.checked,'
+        'disabled:__sd3Mode.value.locked,onChange:$event=>a.value.sd3_reproducible=$event.target.checked},'
+        'null,8,["checked","disabled"]),'
+        'createTextVNode("SD3.5 Medium 可复现模式。默认注意力已观察到数值漂移。勾选后 MMDiT 使用 MATH 注意力，可能增加显存占用和训练时间。"'
+        '+(__sd3Mode.value.locked?" · 由自定义参数控制":""),1)]))'
+        ':createCommentVNode("",!0),'
+    )
     consent = (
         '__isComponentMode()&&__admission.value&&'
         '__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0'
@@ -216,7 +270,7 @@ def patch_training_layout_js(content: str) -> str:
     content = _replace_once(
         content,
         start_row + 'onClick:O}',
-        consent + start_row +
+        reproducible + consent + start_row +
         'disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&'
         '!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0),onClick:O}',
         "start pending disable",

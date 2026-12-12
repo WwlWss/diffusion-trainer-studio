@@ -250,6 +250,14 @@ def prepare_request_config(
         # Reject inappropriate consent *before* invoking that compiler.
         raise ValueError("Experimental Full-BF16 acknowledgement requires Component mode.")
     multi_path, multi_sidecars, _multi_policy = build_multi_caption_sidecar(config, page_type)
+    # Inspect Trainer tables after extracting editor dictionaries. Optimizer
+    # profile names can legitimately match a Trainer option. Reject Standard
+    # opt-ins before launch can stage files, respecting custom TOML precedence.
+    from mikazuki.training_rehydrate import checked_sd3_overrides
+
+    overrides = checked_sd3_overrides(config, custom_overrides)
+    if policy is None and overrides.get("sd3_reproducible", config.get("sd3_reproducible")) is True:
+        raise ValueError("sd3_reproducible requires SD3.5 Medium Component Full-BF16.")
     sidecars, prompt_warnings = prepare_prompt_fields(config, page_type)
 
     # Component requests intentionally stay side-effect free here even for
@@ -264,6 +272,20 @@ def prepare_request_config(
         launch=effective_launch,
         toml_path=toml_path,
     )
+    if "sd3_reproducible" in prepared.config:
+        from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
+
+        problems = sd3_reproducible_blockers(
+            prepared.config, train_type=prepared.train_type, component=policy is not None,
+        )
+        if problems:
+            raise ValueError(problems[0])
+        # Trainer TOML sections flatten into the same namespace as the
+        # validated values and could replace the policy, seed or mode.
+        if prepared.config["sd3_reproducible"] is True:
+            for key, value in prepared.config.items():
+                if isinstance(value, dict):
+                    raise ValueError(f"sd3_reproducible requires flat Trainer TOML, found table [{key}].")
 
     effective_policy_path = prepared.config.get("parameter_policy_config")
     if policy_path is None and effective_policy_path not in (None, ""):
