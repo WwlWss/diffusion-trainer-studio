@@ -14,7 +14,6 @@ import sys
 import time
 
 import torch
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 DEV = Path(__file__).resolve().parents[1] / "scripts" / "dev"
@@ -70,8 +69,11 @@ class Observer:
         elif name == "attention" and self.active and Path(code.co_filename) == MODEL:
             if frame.f_locals["mode"] != "torch":
                 raise RuntimeError("SD3.5 diagnostic requires torch SDPA")
-            if self.trace["backend"] == "math":
-                self.scope.enter_context(sdpa_kernel(SDPBackend.MATH))
+            # Observe the production mode. A diagnostic must never change dispatch.
+            enabled = frame.f_locals.get("sd3_reproducible")
+            if enabled is not (self.trace["backend"] == "math"):
+                raise RuntimeError("Production sd3_reproducible disagrees with requested backend")
+            self.trace["sd3_reproducible"] = enabled
             # Keep CPU operator events for this one attention only. The output
             # grad_fn alone (e.g. ToCopyBackward0) cannot prove math dispatch.
             self.profiler = self.scope.enter_context(
@@ -141,6 +143,8 @@ def main(argv=None):
     if not args.args or args.args[0] != "--":
         parser.error("Expected -- followed by sd3_train_network.py arguments")
 
+    if args.args[1:].count("--sd3_reproducible") != int(args.backend == "math"):
+        parser.error("Expected exactly one --sd3_reproducible for math and none for default")
     observer = Observer(args.backend)
     old_args, old_path, old_trace = sys.argv, sys.path, sys.gettrace()
     with args.trace.open("x", encoding="utf-8") as out:

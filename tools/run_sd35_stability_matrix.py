@@ -25,7 +25,7 @@ from tools.sd35_stability_plan import (
     policy_text, require, worker_command,
 )
 
-SCHEMA = "dts.sd35-stability.v1"
+SCHEMA = "dts.sd35-stability.v2"
 TOKENIZERS = ("openai--clip-vit-large-patch14", "laion--CLIP-ViT-bigG-14-laion2B-39B-b160k",
               "google--t5-v1_1-xxl")
 
@@ -190,6 +190,7 @@ def audit_case(root, plan, case):
         paths[role] = (case.state(root, parent, 1), case.state(root, role, 2))
         for epoch in ((2,) if resumed else (1, 2)):
             row = inspect_state(case.state(root, role, epoch), profile=case.profile,
+                                reproducible=case.backend == "math",
                                 step=case.boundary * epoch, epoch=epoch, batches=case.batches, seed=case.seed,
                                 policy_hash=policy_hash, parent_id=states["A1"]["checkpoint_id"] if resumed else None)
             require(row["source_commit"] == plan["head"] and row["base_model_sha256"] == model_hash
@@ -202,6 +203,7 @@ def audit_case(root, plan, case):
             require(row["manifest"] == states["A1"]["manifest"], "Inconsistent profile topology")
             require(row["rng"] == states[f"A{epoch}"]["rng"], f"{case.name} {role} RNG state drift")
         final = inspect_state(folder / role / (case.output_name + "-state"), profile=case.profile,
+                              reproducible=case.backend == "math",
                               step=case.boundary * 2, epoch=2, batches=case.batches, seed=case.seed,
                               policy_hash=policy_hash, parent_id=states["A1"]["checkpoint_id"] if resumed else None)
         for field in ("source_commit", "base_model_sha256", "order", "manifest", "tensor_data_sha256", "rng"):
@@ -265,6 +267,8 @@ def review(root, plan):
     for case in matrix():
         if case.backend == "math":
             other = results[case.name.removesuffix("-math") + "-default"]
+            for key, state in results[case.name]["states"].items():
+                require(state["rng"] == other["states"][key]["rng"], "RNG state drift across attention modes")
             for role, data in results[case.name]["runs"].items():
                 require(data["trace"]["inputs"] == other["runs"][role]["trace"]["inputs"],
                         "MATH and default controls did not receive identical inputs")

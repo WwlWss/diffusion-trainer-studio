@@ -81,7 +81,7 @@ def _signature(obj):
     return hashlib.sha256(_canonical(obj).encode()).hexdigest()
 
 
-def _reference(profile, steps):
+def _reference(profile, steps, *, reproducible=False):
     """Reconstruct the ordered optimizer routes from the model, never from saved IDs."""
     canonical = policy_text(profile)
     keys = sorted(k for k in ADAPTER_SHAPES if k.endswith(".weight"))
@@ -111,7 +111,7 @@ def _reference(profile, steps):
                  min_lr_ratio=None, num_cycles=1, num_decay_steps=0, num_processes=1, num_stable_steps=steps,
                  num_training_steps=steps, num_warmup_steps=0, power=1, timescale=None)
     execution = build_parameter_policy_execution_contract(
-        train_type="sd3-lora", effective_config=dict(full_bf16=True, mixed_precision="bf16"))
+        train_type="sd3-lora", effective_config=dict(full_bf16=True, mixed_precision="bf16", sd3_reproducible=reproducible))
     manifest = dict(
         version=2, train_type="sd3-lora", trainable_components=sorted(SD3_FULL_BF16_TRAINED_COMPONENTS),
         frozen_components=sorted(SD3_FULL_BF16_FROZEN_COMPONENTS), trainable_parameter_elements=7403520,
@@ -257,7 +257,7 @@ def _model(folder, manifest, order, step, epoch, output_name, final):
 
 
 def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches: int, seed: int,
-                  policy_hash: str, parent_id: str | None) -> dict:
+                  policy_hash: str, parent_id: str | None, reproducible: bool = False) -> dict:
     """Validate a single step or final state. Callers bind source, order and IDs across runs."""
     _require(profile in ("R1", "R2"), "profile")
     accumulation = 1 if profile == "R1" else 2
@@ -275,16 +275,19 @@ def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches:
              "random_states_0.pkl", "scheduler.bin", "train_state.json"}
     _require(not folder.is_symlink() and {p.name for p in folder.iterdir()} == files and
              all((folder / f).is_file() and not (folder / f).is_symlink() for f in files), "state files")
-    reference, routes = _reference(profile, 2 * batches // accumulation)
+    reference, routes = _reference(profile, 2 * batches // accumulation, reproducible=reproducible)
     manifest = _read(folder / "dts_parameter_policy_manifest.json")
     _equal(policy_hash, reference["policy_hash"], "reference policy hash")
     _equal(manifest, reference, "policy manifest, BF16 identity or topology")
     order = _read(folder / "dts_sd3_data_order.json")
     _require(re.fullmatch("[0-9a-f]{64}", order["order_sha256"]), "order digest")
-    _equal(order, dict(schema="dts.sd3.bucket-order.v1", seed=seed, batches=batches, accumulation=accumulation,
-                       order_sha256=order["order_sha256"]), "data order")
+    mode = dict(schema="dts.sd3.bucket-order.v2", sd3_reproducible=True) if reproducible else dict(
+        schema="dts.sd3.bucket-order.v1")
+    _equal(order, dict(**mode, seed=seed, batches=batches, accumulation=accumulation,
+                       order_sha256=order["order_sha256"]), "data order and attention mode")
+    forward = dict(version=2, mmdit_sdpa="math") if reproducible else dict(version=1)
     _equal(_read(folder / "dts_sd3_forward_semantics.json"),
-           dict(schema="dts.sd3.forward-semantics", version=1, model_type_hint="5-medium", depth=_ARCH.depth,
+           dict(**forward, schema="dts.sd3.forward-semantics", model_type_hint="5-medium", depth=_ARCH.depth,
                 hidden_size=_ARCH.hidden_size, num_heads=_ARCH.num_heads, head_dim=_ARCH.head_dim,
                 extra_attention_layers=_ARCH.extra_attention_layers, attention_contract="extra-attention-head-dim-v1"),
            "forward semantics")

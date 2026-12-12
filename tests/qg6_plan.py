@@ -23,6 +23,7 @@ class StabilityPlanTests(unittest.TestCase):
                 args = plan.worker_command(root, case, role, dict.fromkeys(plan.ASSETS, "model"))
                 self.assertNotIn("--experimental_full_bf16_ack", args)
                 self.assertEqual(args.count("--full_bf16"), 1)
+                self.assertEqual(args[args.index("--"):].count("--sd3_reproducible"), int(case.backend == "math"))
                 self.assertEqual(args[args.index("--max_train_steps") + 1], "4" if case.multi else "2")
                 self.assertEqual(args[args.index("--gradient_accumulation_steps") + 1], case.profile[-1])
                 if role in ("C", "D"):
@@ -57,12 +58,12 @@ class StabilityPlanTests(unittest.TestCase):
         case = plan.matrix()[2]
         sample = [dict(epoch=2, key="a")]
         math = "aten::_scaled_dot_product_attention_math"
-        good = dict(ok=True, backend="math", kernels={math: 37}, forwards=[[math] * 37],
+        good = dict(ok=True, sd3_reproducible=True, backend="math", kernels={math: 37}, forwards=[[math] * 37],
                     inputs=[dict.fromkeys(plan.INPUTS, "1" * 64)], samples=sample,
                     batch_seconds=[1.0], train_seconds=1.0, peak_allocated_bytes=1, peak_reserved_bytes=2)
         plan.check_trace(good, case=case, samples=sample)
         wrong = "aten::_scaled_dot_product_efficient_attention"
-        for changes in (dict(ok=False), dict(kernels={math: 35}), dict(samples=[]), dict(inputs=[{}]),
+        for changes in (dict(sd3_reproducible=1), dict(sd3_reproducible=False), dict(ok=False), dict(kernels={math: 35}), dict(samples=[]), dict(inputs=[{}]),
                         dict(kernels={wrong: 37}, forwards=[[wrong] * 37]), dict(train_seconds=float("nan"))):
             with self.assertRaises(ValueError):
                 plan.check_trace({**good, **changes}, case=case, samples=sample)

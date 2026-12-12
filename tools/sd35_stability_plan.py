@@ -110,6 +110,8 @@ def worker_command(root, case, role, models):
         args.extend(["--" + flag, str(models[flag])])
     if case.multi:
         args.extend(["--caption_extension", ".txt"])
+    if case.backend == "math":
+        args.append("--sd3_reproducible")
     if role in ("C", "D"):
         args.extend(["--resume", str(case.state(root, "A", 1))])
     return args
@@ -141,6 +143,7 @@ def expected_order(case, root):
 
 def check_trace(trace, *, case, samples):
     require(trace["backend"] == case.backend and trace["samples"] == samples, "Backend or sample order drift")
+    require(trace.get("sd3_reproducible") is (case.backend == "math"), "Missing or incorrect production mode")
     require(len(trace["inputs"]) == len(samples), "Missing training forwards")
     for row in trace["inputs"]:
         require(set(row) == INPUTS and all(re.fullmatch("[0-9a-f]{64}", v) for v in row.values()),

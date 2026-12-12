@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 from tools import sd35_stability_worker as worker
+from tests.test_sd3_attention_math import _production_classes
 
 
 def from_file(path):
@@ -21,18 +22,19 @@ def from_file(path):
     return decorate
 
 
+attention = _production_classes()["attention"]
+
+
 def fixture(count=37):
     q = torch.ones(1, 1, 2, 8, requires_grad=True)
 
-    @from_file(worker.MODEL)
-    def attention(mode="torch"):
-        return torch.nn.functional.scaled_dot_product_attention(q, q, q)
+    enabled = "--sd3_reproducible" in sys.argv
 
     @from_file(worker.SCRIPT)
     def get_noise_pred_and_target(is_train=True):
         noise = latents = context = timesteps = lg_pooled = q
         for _ in range(count):
-            attention()
+            attention(q[0], q[0], q[0], head_dim=8, mode="torch", sd3_reproducible=enabled)
         return noise, latents, context, timesteps, lg_pooled
 
     class Dataset:
@@ -70,7 +72,8 @@ class WorkerTests(unittest.TestCase):
         try:
             with (patch.object(worker.runpy, "run_path", run),
                   patch.object(Path, "open", return_value=nullcontext(output))):
-                worker.main(["--backend", backend, "--trace", "unused", "--", "--seed", "4"])
+                mode = ["--sd3_reproducible"] if backend == "math" else []
+                worker.main(["--backend", backend, "--trace", "unused", "--", "--seed", "4", *mode])
         finally:
             self.assertIs(sys.argv, args)
             self.assertIs(sys.path, path)
@@ -81,7 +84,8 @@ class WorkerTests(unittest.TestCase):
     def test_dispatch(self):
         def train(script, run_name):
             self.assertEqual((script, run_name), (str(worker.SCRIPT), "__main__"))
-            self.assertEqual(sys.argv, [script, "--seed", "4"])
+            self.assertEqual(sys.argv[:3], [script, "--seed", "4"])
+            self.assertEqual("--sd3_reproducible" in sys.argv, backend == "math")
             fixture()
             raise SystemExit(0)
 
@@ -90,6 +94,7 @@ class WorkerTests(unittest.TestCase):
                 self.invoke(backend, train)
                 data = self.data
                 self.assertTrue(data["ok"])
+                self.assertIs(data["sd3_reproducible"], backend == "math")
                 self.assertEqual(data["samples"], [{"epoch": 3, "key": "a.png"}, {"epoch": 3, "key": "b.png"}])
                 expected = worker.digest(torch.ones(1, 1, 2, 8))
                 self.assertEqual(data["inputs"], [dict.fromkeys(worker.INPUTS, expected)])
@@ -97,6 +102,14 @@ class WorkerTests(unittest.TestCase):
                 self.assertGreater(data["train_seconds"], 0)
                 if backend == "math":
                     self.assertEqual(data["kernels"], {worker.MATH: 37})
+
+    def test_ignored_switch_is_fatal(self):
+        def ignores_switch(*args, **kwargs):
+            sys.argv.remove("--sd3_reproducible")
+            fixture()
+        with self.assertRaisesRegex(RuntimeError, "Production sd3_reproducible"):
+            self.invoke("math", ignores_switch)
+        self.assertFalse(self.data["ok"])
 
     def test_unexpected_dispatch_is_fatal(self):
         event = SimpleNamespace(name="aten::_scaled_dot_product_efficient_attention")
