@@ -4780,6 +4780,14 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
     with open(config_path, "r", encoding="utf-8") as f:
         config_dict = toml.load(f)
 
+    # Check the source before argparse can shadow a quoted value or section.
+    if "sd3_reproducible" in config_dict and type(config_dict["sd3_reproducible"]) is not bool:
+        raise ValueError("sd3_reproducible must be a TOML boolean.")
+    if config_dict.get("sd3_reproducible") is True and parser.get_default("sd3_reproducible") is not False:
+        raise ValueError("Only the SD3 LoRA trainer accepts sd3_reproducible=true.")
+    if any(isinstance(section, dict) and "sd3_reproducible" in section for section in config_dict.values()):
+        raise ValueError("sd3_reproducible must be a top-level TOML boolean.")
+
     # combine all sections into one
     ignore_nesting_dict = {}
     for section_name, section_dict in config_dict.items():

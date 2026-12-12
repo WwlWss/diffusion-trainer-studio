@@ -57,6 +57,7 @@ class ParameterPolicyExecutionContract:
     mixed_precision: str
     expected_trainable_parameter_dtype: str
     require_live_root_identity: bool
+    sd3_reproducible: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.train_type, str):
@@ -102,6 +103,8 @@ class ParameterPolicyExecutionContract:
                 "full_bf16 execution contract requires live-root identity auditing."
             )
 
+        if type(self.sd3_reproducible) is not bool or (self.sd3_reproducible and normalized_train_type != "sd3-lora"):
+            raise ValueError("sd3_reproducible requires an SD3 Full-BF16 execution contract.")
         object.__setattr__(self, "train_type", normalized_train_type)
         object.__setattr__(self, "mixed_precision", normalized_mixed_precision)
         object.__setattr__(
@@ -131,7 +134,7 @@ class ParameterPolicyExecutionContract:
                 "Parameter Policy execution identity requires a non-empty train_type."
             )
 
-        return {
+        identity = {
             "schema": PARAMETER_POLICY_EXECUTION_IDENTITY_SCHEMA,
             "version": PARAMETER_POLICY_EXECUTION_IDENTITY_VERSION,
             "train_type": normalized_train_type,
@@ -142,6 +145,11 @@ class ParameterPolicyExecutionContract:
                 }
             },
         }
+
+        # Preserve the exact pre-QG7 identity and signature for default execution.
+        if self.sd3_reproducible:
+            identity["features"]["sd3_reproducible"] = {"mmdit_sdpa": "math"}
+        return identity
 
     def execution_signature(self) -> str:
         return _sha256_json(self.execution_identity())
@@ -328,6 +336,13 @@ def build_parameter_policy_execution_contract(
     """
 
     features = active_parameter_policy_execution_features(effective_config)
+    normalized_train_type = str(train_type or "").strip().lower()
+    if "sd3_reproducible" in effective_config:
+        from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
+
+        blockers = sd3_reproducible_blockers(effective_config, train_type=normalized_train_type, component=True)
+        if blockers:
+            raise ValueError(blockers[0])
     if not features:
         return None
 
@@ -337,7 +352,6 @@ def build_parameter_policy_execution_contract(
             f"combination {features!r}."
         )
 
-    normalized_train_type = str(train_type or "").strip().lower()
     if not normalized_train_type:
         raise ValueError(
             "Parameter Policy execution contract requires a non-empty train_type."
@@ -350,6 +364,7 @@ def build_parameter_policy_execution_contract(
         mixed_precision=mixed_precision,
         expected_trainable_parameter_dtype="bfloat16",
         require_live_root_identity=True,
+        sd3_reproducible=effective_config.get("sd3_reproducible", False),
     )
 
 
@@ -496,6 +511,14 @@ def parameter_policy_execution_blockers(
         # Preview/Start must report an actionable blocker, not a crashed API.
         # The direct contract builder still fails closed with ValueError.
         return [str(exc)]
+    if "sd3_reproducible" in effective_config:
+        from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
+
+        blockers = sd3_reproducible_blockers(
+            effective_config, train_type=str(train_type or "").strip().lower(), component=True,
+        )
+        if blockers:
+            return list(blockers)
     if "full_bf16" not in features:
         return []
 

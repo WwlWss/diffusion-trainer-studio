@@ -4081,6 +4081,12 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
     with open(config_path, "r", encoding="utf-8") as f:
         config_dict = toml.load(f)
 
+    # TOML may otherwise inject unsupported options directly into argparse.Namespace.
+    if config_dict.get("sd3_reproducible", False) is not False or any(
+        isinstance(section, dict) and "sd3_reproducible" in section for section in config_dict.values()
+    ):
+        raise ValueError("This trainer does not support sd3_reproducible.")
+
     # combine all sections into one
     ignore_nesting_dict = {}
     for section_name, section_dict in config_dict.items():

@@ -254,7 +254,8 @@ def sd3_full_bf16_asset_blockers(config: Mapping[str, Any]) -> list[str]:
     if config.get("resume"):
         from mikazuki.sd3_full_bf16_order import resolve_order_seed
         try:
-            resolve_order_seed(config.get("seed"), config["resume"])
+            resolve_order_seed(config.get("seed"), config["resume"],
+                               reproducible=config.get("sd3_reproducible", False))
         except (ValueError, TypeError) as exc:
             return [f"SD3 Full-BF16 resume order check failed: {exc}"]
     raw = config.get("pretrained_model_name_or_path")
@@ -306,6 +307,23 @@ def sd3_full_bf16_asset_blockers(config: Mapping[str, Any]) -> list[str]:
     return []
 
 
+def sd3_reproducible_blockers(
+    config: Mapping[str, Any], *, train_type: str, component: bool,
+) -> tuple[str, ...]:
+    """Pure mode eligibility. R1/R2 policy and asset validation remain mandatory."""
+    enabled = config.get("sd3_reproducible", False)
+    if type(enabled) is not bool:
+        return ("sd3_reproducible must be a boolean.",)
+    if not enabled:
+        return ()
+    if train_type != "sd3-lora" or component is not True or config.get("full_bf16") is not True:
+        return ("sd3_reproducible requires SD3.5 Medium Component Full-BF16.",)
+    for flag in ("xformers", "mem_eff_attn"):
+        if config.get(flag, False) is not False:
+            return (f"sd3_reproducible cannot be combined with {flag}.",)
+    return ()
+
+
 def sd3_full_bf16_config_blockers(
     canonical_policy: Mapping[str, Any],
     effective_config: Mapping[str, Any],
@@ -313,6 +331,10 @@ def sd3_full_bf16_config_blockers(
     """Pure R1/R2 candidate scope validation (no filesystem or Torch imports)."""
     if not isinstance(canonical_policy, Mapping) or not isinstance(effective_config, Mapping):
         return ["SD3 Full-BF16 needs canonical policy and effective-config mappings."]
+
+    blockers = sd3_reproducible_blockers(effective_config, train_type="sd3-lora", component=True)
+    if blockers:
+        return list(blockers)
 
     # Type compatibility is an independent safety condition. A quoted TOML
     # "false" is True to the legacy Trainer, so no such string may be treated
@@ -439,6 +461,7 @@ def sd3_full_bf16_scope_blockers(
 __all__ = [
     "SD3_FULL_BF16_TRAINED_COMPONENTS",
     "SD3_FULL_BF16_FROZEN_COMPONENTS",
+    "sd3_reproducible_blockers",
     "sd3_full_bf16_config_blockers",
     "sd3_full_bf16_asset_blockers",
     "sd3_full_bf16_scope_blockers",

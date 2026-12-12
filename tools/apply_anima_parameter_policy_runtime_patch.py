@@ -43,6 +43,8 @@ def patch_train_network(text: str) -> str:
         """        args_util.verify_training_args(args)\n""",
         """        if "experimental_full_bf16_ack" in vars(args):
             raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
+        if getattr(args, "sd3_reproducible", False) is not False:
+            raise ValueError("This trainer does not support sd3_reproducible.")
         if parameter_policy_requested:
             from library import dts_parameter_policy_bridge
             dts_parameter_policy_bridge.preflight_component_runtime_booleans(
@@ -179,6 +181,8 @@ def patch_anima_train(text: str) -> str:
         """def train(args):
     if "experimental_full_bf16_ack" in vars(args):
         raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
+    if getattr(args, "sd3_reproducible", False) is not False:
+        raise ValueError("This trainer does not support sd3_reproducible.")
     parameter_policy_requested = bool(str(getattr(args, "parameter_policy_config", "") or "").strip())
     if parameter_policy_requested:
         from library import dts_parameter_policy_bridge

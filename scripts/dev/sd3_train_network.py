@@ -129,6 +129,12 @@ class Sd3NetworkTrainer(train_network.NetworkTrainer):
         )
         mmdit = sd3_utils.load_mmdit(state_dict, loading_dtype, "cpu")
         self.model_type = mmdit.model_type
+        if getattr(args, "sd3_reproducible", False) is True:
+            # NetworkTrainer has checked both the initial and final experiment admission.
+            from library.sd3_reproducible import enable_reproducible_attention
+
+            enable_reproducible_attention(mmdit)
+            logger.info("sd3_reproducible enabled: SD3.5 Medium MMDiT uses math SDPA only (higher memory use).")
         mmdit.set_pos_emb_random_crop_rate(args.pos_emb_random_crop_rate)
 
         # set resolutions for positional embeddings
@@ -588,8 +594,13 @@ class Sd3NetworkTrainer(train_network.NetworkTrainer):
 
 def setup_parser() -> argparse.ArgumentParser:
     parser = train_network.setup_parser()
+    parser.allow_abbrev = False  # Require an explicit mode selection.
     train_util.add_dit_training_arguments(parser)
     sd3_train_utils.add_sd3_training_arguments(parser)
+    parser.add_argument(
+        "--sd3_reproducible", action="store_true", default=False,
+        help="Use math SDPA only for SD3.5 Medium MMDiT in the Component Full-BF16 experiment. Requires more memory.",
+    )
     return parser
 
 
@@ -599,6 +610,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
     args = train_util.read_config_from_file(args, parser)
+    if type(args.sd3_reproducible) is not bool:
+        raise ValueError("sd3_reproducible must be a boolean (true or false).")
     # Consume only the final parsed Namespace; a TOML reparse restores argparse defaults.
     # The strict one-shot intent travels separately and cannot enter training config.
     admission_intent = train_network.extract_direct_trainer_admission_intent(args)

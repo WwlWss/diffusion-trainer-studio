@@ -575,6 +575,12 @@ class NetworkTrainer:
                 )
             if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
                 raise ValueError("Unsupported Direct Trainer early Admission status.")
+        sd3_reproducible = getattr(args, "sd3_reproducible", False)
+        if type(sd3_reproducible) is not bool or (sd3_reproducible and not sd3_experiment):
+            raise ValueError("sd3_reproducible must be boolean and requires admitted SD3 Component Full-BF16.")
+        if (not sd3_experiment and getattr(args, "resume", None)
+                and os.path.isfile(os.path.join(args.resume, "dts_sd3_data_order.json"))):
+            raise ValueError("Cannot resume an SD3 Component Full-BF16 checkpoint outside its original mode.")
         train_util.prepare_dataset_args(args, True)
         deepspeed_utils.prepare_deepspeed_args(args)
         setup_logging(args, reset=True)
@@ -585,7 +591,7 @@ class NetworkTrainer:
 
         if sd3_experiment:
             from mikazuki.sd3_full_bf16_order import resolve_order_seed
-            args.seed = resolve_order_seed(args.seed, args.resume)
+            args.seed = resolve_order_seed(args.seed, args.resume, reproducible=sd3_reproducible)
         elif args.seed is None:
             args.seed = random.randint(0, 2**32)
         set_seed(args.seed)
@@ -660,7 +666,7 @@ class NetworkTrainer:
             from mikazuki.sd3_full_bf16_order import bind_order
             sd3_order = bind_order(
                 train_dataset_group, seed=args.seed,
-                accumulation=args.gradient_accumulation_steps, resume=args.resume,
+                accumulation=args.gradient_accumulation_steps, resume=args.resume, reproducible=sd3_reproducible,
             )
 
         current_epoch = Value("i", 0)
@@ -717,6 +723,10 @@ class NetworkTrainer:
                 )
             if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
                 raise ValueError("Unsupported Direct Trainer final Admission status.")
+
+        if (getattr(args, "sd3_reproducible", False) is not sd3_reproducible
+                or sd3_experiment != (sd3_order is not None)):
+            raise ValueError("SD3 execution mode changed during dataset preparation.")
 
         # acceleratorを準備する
         logger.info("preparing accelerator")

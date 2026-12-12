@@ -542,10 +542,12 @@ def vanilla_attention(q, k, v, mask, scale=None):
     return torch.bmm(p_attn, v)
 
 
-def attention(q, k, v, head_dim, mask=None, scale=None, mode="xformers"):
+def attention(q, k, v, head_dim, mask=None, scale=None, mode="xformers", *, sd3_reproducible=False):
     """
     q, k, v: [B, L, D]
     """
+    if sd3_reproducible and mode != "torch":
+        raise ValueError("sd3_reproducible requires torch SDPA for every MMDiT attention.")
     pre_attn_layout = MEMORY_LAYOUTS[mode][0]
     post_attn_layout = MEMORY_LAYOUTS[mode][1]
     q = pre_attn_layout(q, head_dim)
@@ -555,7 +557,13 @@ def attention(q, k, v, head_dim, mask=None, scale=None, mode="xformers"):
     # scores = ATTN_FUNCTION[mode](q, k.to(q), v.to(q), mask, scale=scale)
     if mode == "torch":
         assert scale is None
-        scores = F.scaled_dot_product_attention(q, k.to(q), v.to(q), mask)  # , scale=scale)
+        if sd3_reproducible:
+            from library.sd3_reproducible import math_sdpa_scope
+
+            with math_sdpa_scope():
+                scores = F.scaled_dot_product_attention(q, k.to(q), v.to(q), mask)
+        else:
+            scores = F.scaled_dot_product_attention(q, k.to(q), v.to(q), mask)
     elif mode == "xformers":
         scores = memory_efficient_attention(q, k.to(q), v.to(q), mask, scale=scale)
     else:
@@ -693,6 +701,7 @@ class MMDiTBlock(nn.Module):
 
         self.head_dim = self.x_block.attn.head_dim
         self.mode = self.x_block.attn_mode
+        self.sd3_reproducible = False
         self.gradient_checkpointing = False
 
     def enable_gradient_checkpointing(self):
@@ -712,13 +721,15 @@ class MMDiTBlock(nn.Module):
         k = torch.concat((ctx_qkv[1], x_qkv[1]), dim=1)
         v = torch.concat((ctx_qkv[2], x_qkv[2]), dim=1)
 
-        attn = attention(q, k, v, head_dim=self.head_dim, mode=self.mode)
+        attn = attention(q, k, v, head_dim=self.head_dim, mode=self.mode, sd3_reproducible=self.sd3_reproducible)
         ctx_attn_out = attn[:, :ctx_len]
         x_attn_out = attn[:, ctx_len:]
 
         if self.x_block.x_block_self_attn:
             x_q2, x_k2, x_v2 = x_qkv2
-            attn2 = attention(x_q2, x_k2, x_v2, head_dim=self.x_block.attn2.head_dim, mode=self.mode)
+            attn2 = attention(
+                x_q2, x_k2, x_v2, head_dim=self.x_block.attn2.head_dim, mode=self.mode, sd3_reproducible=self.sd3_reproducible
+            )
             x = self.x_block.post_attention_x(x_attn_out, attn2, *x_intermediates)
         else:
             x = self.x_block.post_attention(x_attn_out, *x_intermediates)

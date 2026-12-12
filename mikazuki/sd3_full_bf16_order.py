@@ -11,27 +11,50 @@ import secrets
 ORDER_FILE = "dts_sd3_data_order.json"
 
 
-def resolve_order_seed(seed: int | None, resume: str | None) -> int:
+def _mode_fields(reproducible: bool) -> dict:
+    if type(reproducible) is not bool:
+        raise ValueError("sd3_reproducible must be a boolean.")
+    if reproducible:
+        return {"schema": "dts.sd3.bucket-order.v2", "sd3_reproducible": True}
+    return {"schema": "dts.sd3.bucket-order.v1"}
+
+
+def resolve_order_seed(seed: int | None, resume: str | None, *, reproducible: bool = False) -> int:
     """Choose the seed before cache generation. Never guess a legacy resume order."""
     if resume:
-        saved = read_order(resume)
+        saved = read_order(resume, reproducible=reproducible)
         if seed is not None and seed != saved["seed"]:
             raise ValueError("SD3 Full-BF16 resume seed does not match the checkpoint.")
         return saved["seed"]
     return secrets.randbits(32) if seed is None else seed
 
 
-def read_order(directory) -> dict:
+def read_order(directory, *, reproducible: bool = False) -> dict:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate data order field.")
+        return obj
+
     try:
-        value = json.loads((Path(directory) / ORDER_FILE).read_text(encoding="utf-8"))
+        value = json.loads((Path(directory) / ORDER_FILE).read_text(encoding="utf-8"), object_pairs_hook=unique)
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"SD3 Full-BF16 resume requires a valid {ORDER_FILE}. "
             "Start a new run for checkpoints without a verified data order."
         ) from exc
-    if (not isinstance(value, dict) or value.get("schema") != "dts.sd3.bucket-order.v1"
-            or type(value.get("seed")) is not int or not 0 <= value["seed"] < 2**32):
+    mode = _mode_fields(reproducible)
+    if (not isinstance(value, dict) or type(value.get("seed")) is not int
+            or not 0 <= value["seed"] < 2**32):
         raise ValueError("Invalid SD3 Full-BF16 checkpoint data order.")
+    # A v1 record means default dispatch. Never infer MATH from an absent field.
+    if (value.get("schema") != mode["schema"] or value.get("sd3_reproducible", False) is not reproducible
+            or set(value) != set(mode) | {"seed", "batches", "accumulation", "order_sha256"}):
+        raise ValueError("SD3 Full-BF16 checkpoint mode is invalid or differs from sd3_reproducible. "
+                         "Restore the original mode or start a new run.")
+    if type(value["batches"]) is not int or type(value["accumulation"]) is not int:
+        raise ValueError("Invalid SD3 Full-BF16 checkpoint data order geometry.")
+    check_accumulation(value["batches"], value["accumulation"])
     return value
 
 
@@ -44,7 +67,8 @@ def check_accumulation(batches: int, accumulation: int) -> None:
         )
 
 
-def bind_order(group, *, seed: int, accumulation: int, resume: str | None) -> dict:
+def bind_order(group, *, seed: int, accumulation: int, resume: str | None,
+               reproducible: bool = False) -> dict:
     """Bind the ordered, repeated bucket keys and captions before the first shuffle.
 
     The dataset builder already created the epoch-zero buckets. Digest the
@@ -70,13 +94,13 @@ def bind_order(group, *, seed: int, accumulation: int, resume: str | None) -> di
         digest.update(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         digest.update(b"\n")
     contract = {
-        "schema": "dts.sd3.bucket-order.v1",
+        **_mode_fields(reproducible),
         "seed": seed,
         "batches": len(group),
         "accumulation": accumulation,
         "order_sha256": digest.hexdigest(),
     }
-    if resume and read_order(resume) != contract:
+    if resume and read_order(resume, reproducible=reproducible) != contract:
         raise ValueError("SD3 Full-BF16 resume dataset order, captions or geometry changed.")
     return contract
 
@@ -101,7 +125,7 @@ def register_order_hooks(accelerator, dataloader, contract: dict) -> None:
         os.replace(tmp, path)
 
     def load_hook(models, input_dir):
-        if read_order(input_dir) != contract:
+        if read_order(input_dir, reproducible=contract.get("sd3_reproducible", False)) != contract:
             raise ValueError("SD3 Full-BF16 data order changed before checkpoint load.")
 
     accelerator.register_save_state_pre_hook(save_hook)

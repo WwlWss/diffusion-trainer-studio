@@ -71,7 +71,10 @@ def forward_semantics_for_mmdit(mmdit: Any) -> dict[str, Any] | None:
             raise SD3ForwardSemanticsError(
                 f"SD3 extra-attention block {index} has incompatible num_heads"
             )
-    return {
+    modes = [getattr(block, "sd3_reproducible", False) for block in blocks]
+    if any(type(mode) is not bool or mode is not modes[0] for mode in modes):
+        raise SD3ForwardSemanticsError("Inconsistent SD3 reproducible attention across MMDiT blocks")
+    contract = {
         "schema": SD3_FORWARD_SEMANTICS_SCHEMA,
         "version": SD3_FORWARD_SEMANTICS_VERSION,
         "attention_contract": SD3_EXTRA_ATTENTION_ALGORITHM,
@@ -82,6 +85,10 @@ def forward_semantics_for_mmdit(mmdit: Any) -> dict[str, Any] | None:
         "head_dim": head_dim,
         "extra_attention_layers": extra_layers,
     }
+    if modes[0]:
+        # A standard SD3 loader also reads this record, even without a Component policy.
+        contract.update(version=2, mmdit_sdpa="math")
+    return contract
 
 
 def validate_sd3_forward_checkpoint(directory: str | os.PathLike[str], contract: dict[str, Any]) -> None:
@@ -99,7 +106,7 @@ def validate_sd3_forward_checkpoint(directory: str | os.PathLike[str], contract:
         raise SD3ForwardSemanticsError(
             f"Invalid SD3 forward-semantics sidecar {path}: {exc}"
         ) from exc
-    if actual != contract:
+    if json.dumps(actual, sort_keys=True) != json.dumps(contract, sort_keys=True):
         raise SD3ForwardSemanticsError(
             "SD3 checkpoint forward-semantics mismatch: expected "
             f"{contract!r}, got {actual!r}. Start a new stage instead of --resume."
