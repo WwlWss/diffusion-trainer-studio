@@ -948,6 +948,25 @@ class ParameterPolicyTrainerSession:
             ).hexdigest()
         return scheduler
 
+    def assert_sd3_full_bf16_gradients(self) -> int:
+        """Check the live optimizer-owned tensors after backward, before step."""
+        if self.train_type != "sd3-lora" or self.execution_contract is None:
+            raise ParameterPolicyTrainerRuntimeError("Expected SD3 Component Full-BF16.")
+        self.assert_execution_dtype_contract()
+        parameters = self.trainable_parameters
+        if not parameters:
+            raise ParameterPolicyTrainerRuntimeError("No SD3 optimizer-owned parameters.")
+        for parameter in parameters:
+            gradient = parameter.grad
+            if (parameter.dtype != torch.bfloat16 or parameter.device.type != "cuda"
+                    or gradient is None or gradient.dtype != torch.bfloat16
+                    or gradient.device != parameter.device):
+                raise ParameterPolicyTrainerRuntimeError(
+                    "SD3 Full-BF16 requires a live CUDA BF16 gradient for each "
+                    "optimizer-owned BF16 parameter before step."
+                )
+        return len(parameters)
+
     def assert_execution_dtype_contract(self) -> None:
         if self.execution_contract is None:
             return
@@ -1668,13 +1687,17 @@ def create_parameter_policy_session(
         raise ParameterPolicyTrainerRuntimeError(
             "Late Direct Trainer Admission result drifted from the frozen snapshot."
         )
-    if late_admission.status in ("blocked", "ack_required", "experimental_host_candidate"):
+    sd3_experiment = (
+        late_backend == "sd3-lora" and admission_snapshot.is_sd3_experiment
+        and admission_intent.experimental_full_bf16_ack is True
+    )
+    if not sd3_experiment and late_admission.status in ("blocked", "ack_required", "experimental_host_candidate"):
         raise ParameterPolicyTrainerRuntimeError(
             "Late Direct Trainer Admission remains held: "
             + late_admission.status + "; "
             + "; ".join(late_admission.runtime_blockers)
         )
-    if late_admission.status not in ("inactive", "legacy_approved"):
+    if not sd3_experiment and late_admission.status not in ("inactive", "legacy_approved"):
         raise ParameterPolicyTrainerRuntimeError(
             "Late Direct Trainer Admission status is not executable."
         )
@@ -1697,6 +1720,7 @@ def create_parameter_policy_session(
         train_type=train_type,
         effective_config=effective_config,
         require_assets=True,  # Direct trainer must never inherit Preview's bypass.
+        **({"sd3_admission": late_admission} if sd3_experiment else {}),
     )
     if execution_blockers:
         raise ParameterPolicyTrainerRuntimeError(

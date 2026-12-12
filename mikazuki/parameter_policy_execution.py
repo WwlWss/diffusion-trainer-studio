@@ -482,6 +482,7 @@ def parameter_policy_execution_blockers(
     train_type: str,
     effective_config: Mapping[str, Any],
     require_assets: bool = True,
+    sd3_admission=None,
 ) -> list[str]:
     """Return execution-feature blockers for one canonical Component policy.
 
@@ -537,13 +538,31 @@ def parameter_policy_execution_blockers(
         subject=f"backend={normalized_train_type!r} full_bf16",
         qualification=backend_qualification,
     )
-    if backend_blocker is not None:
+    if sd3_admission is not None:
+        from mikazuki.parameter_policy_admission import (
+            ComponentAdmission, assess_component_training_admission,
+        )
+
+        # Only the missing SD3 backend release is advisory for this experiment.
+        # Recompute source eligibility. Never trust a caller's status alone.
+        if not (
+            normalized_train_type == "sd3-lora"
+            and require_assets is True
+            and type(sd3_admission) is ComponentAdmission
+            and sd3_admission.purpose in ("start", "direct_trainer")
+            and sd3_admission.status == "experimental_host_candidate"
+            and sd3_admission == assess_component_training_admission(
+                canonical_policy, train_type=normalized_train_type,
+                effective_config=effective_config, purpose=sd3_admission.purpose,
+                experimental_ack=True,
+            )
+        ):
+            return ["Invalid experimental SD3 Full-BF16 admission."]
+    elif backend_blocker is not None:
         return [backend_blocker]
 
     if normalized_train_type == "sd3-lora":
-        # D1-SD3C2-A: no promotion. This is a second, model/target/optimizer
-        # scoped gate *after* the backend's evidence-bound release check.
-        # Preview, Start and direct trainer all call this same blocker path.
+        # Always apply model, target and optimizer scope to a live job.
         from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_scope_blockers
 
         sd3_scope_blockers = sd3_full_bf16_scope_blockers(

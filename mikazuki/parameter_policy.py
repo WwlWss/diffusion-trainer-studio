@@ -595,6 +595,7 @@ def parameter_policy_runtime_blockers(
     effective_config: Mapping[str, Any] | None = None,
     integrated_train_types: Iterable[str] = (),
     require_assets: bool = True,
+    experimental_ack: bool = False,
 ) -> list[str]:
     """Return deterministic blockers for request-level Component-wise Start.
 
@@ -675,9 +676,25 @@ def parameter_policy_runtime_blockers(
                     train_type=normalized_train_type,
                     effective_config=effective_config,
                     purpose="start" if require_assets else "preview",
-                    experimental_ack=False,
+                    experimental_ack=(
+                        experimental_ack if normalized_train_type == "sd3-lora"
+                        and require_assets is True else False
+                    ),
                 )
-                if normalized_train_type in {"sd-lora", "sdxl-lora"}:
+                if normalized_train_type == "sd3-lora" and admission.status == "ack_required":
+                    # Preview and Export never read headers or consume consent.
+                    if require_assets:
+                        from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_asset_blockers
+
+                        blockers.extend(sd3_full_bf16_asset_blockers(effective_config))
+                    blockers.extend(admission.runtime_blockers)
+                elif normalized_train_type == "sd3-lora" and admission.status == "experimental_host_candidate":
+                    blockers.extend(parameter_policy_execution_blockers(
+                        canonical, train_type=normalized_train_type,
+                        effective_config=effective_config, require_assets=require_assets,
+                        sd3_admission=admission,
+                    ))
+                elif normalized_train_type in {"sd-lora", "sdxl-lora"}:
                     # Source-audited: typed admission replaces *only* the
                     # certificate-only blocker. Hard failures retain the
                     # original execution validator as an independent guard.
@@ -692,7 +709,7 @@ def parameter_policy_runtime_blockers(
                             )
                         )
                 else:
-                    # Not yet source-audited (SD3/Flux/Anima/etc): keep prior
+                    # Outside audited scope (including SD3 variants): keep prior
                     # release diagnostics, then add the source-owned hard
                     # capability findings. A forged qualified row cannot
                     # remove either safety boundary.

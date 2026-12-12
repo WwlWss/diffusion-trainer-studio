@@ -164,7 +164,9 @@ def _canonical_effective_config_value(value: object, active: set[int]) -> object
             raise ValueError("Cyclic effective training config sequence.")
         active.add(identity)
         try:
-            return [_canonical_effective_config_value(item, active) for item in value]
+            # Keep the trainer's (width, height) tuple for scope validation.
+            # json.dumps still encodes both sequences as arrays for the hash.
+            return type(value)(_canonical_effective_config_value(item, active) for item in value)
         finally:
             active.remove(identity)
     raise TypeError(f"Unsupported effective training config value: {type(value).__name__}.")
@@ -212,6 +214,14 @@ class DirectTrainerAdmissionSnapshot:
         if self.admission.purpose != "direct_trainer":
             raise ValueError("Direct Trainer snapshot requires direct_trainer admission.")
 
+    @property
+    def is_sd3_experiment(self) -> bool:
+        return (
+            self.train_type == "sd3-lora"
+            and self.experimental_ack is True
+            and self.admission.status == "experimental_host_candidate"
+        )
+
     def assert_matches(
         self, *, policy_hash: str, effective_config_fingerprint: str,
         train_type: str, experimental_ack: bool,
@@ -255,6 +265,14 @@ def prepare_direct_trainer_admission(
         purpose="direct_trainer",
         experimental_ack=acknowledgement,
     )
+    if backend == "sd3-lora" and admission.status == "experimental_host_candidate":
+        # Reject missing or incompatible assets before model allocation.
+        # Late Session independently re-reads them before scanning live roots.
+        from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_asset_blockers
+
+        errors = sd3_full_bf16_asset_blockers(detached_config)
+        if errors:
+            raise ValueError("; ".join(errors))
     return DirectTrainerAdmissionSnapshot(
         policy_hash=policy_hash,
         effective_config_fingerprint=config_hash,

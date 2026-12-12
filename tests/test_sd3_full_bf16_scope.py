@@ -2,8 +2,8 @@
 
 There is no qualification promotion, model value load, Torch, or CUDA here.
 A temporarily patched test-only qualification row exercises the legacy
-release path while the independent QG-1B2 source-capability audit remains
-HOLD for SD3; a spoofed release row cannot authorize Start.
+release path. It must never replace the independent QG-3 per-job consent,
+asset and execution guards.
 """
 from __future__ import annotations
 
@@ -523,8 +523,7 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                     prepare(copy.deepcopy(request), "sd3-lora", launch=True)
 
     def test_r1_r2_ui_request_uses_real_resolution_and_config_path(self):
-        # A synthetic *release row* does not satisfy the later QG-1B2
-        # independently source-audited SD3 implementation requirement.
+        # Even a synthetic release row must not remove per-job consent.
         prepare = _real_prepare_request()
         qualified = execution.ExecutionFeatureQualification(
             "qualified", "test-only future R1/R2", "test:sd3c2a-production-shape",
@@ -555,13 +554,8 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                         len(prepared.runtime_blockers), 1,
                         prepared.runtime_blockers,
                     )
-                    self.assertTrue(
-                        prepared.runtime_blockers[0].startswith(
-                            "capability.backend.audit_required:"
-                        ),
-                        prepared.runtime_blockers,
-                    )
-                    self.assertEqual(prepared.admission.status, "blocked")
+                    self.assertIn("per-job", prepared.runtime_blockers[0])
+                    self.assertEqual(prepared.admission.status, "ack_required")
                     self.assertFalse(prepared.admission.host_admissible)
                     self.assertEqual(prepared.config["resolution"], "512,512")
 
@@ -623,16 +617,11 @@ class SD3C2AScopeContractTests(unittest.TestCase):
         )):
             preview = prepare(self._ui_request_config(missing), "sd3-lora", launch=False)
             self.assertEqual(len(preview.runtime_blockers), 1, preview.runtime_blockers)
-            self.assertTrue(
-                preview.runtime_blockers[0].startswith("capability.backend.audit_required:"),
-                preview.runtime_blockers,
-            )
-            self.assertEqual(preview.admission.status, "blocked")
+            self.assertIn("per-job", preview.runtime_blockers[0])
+            self.assertEqual(preview.admission.status, "ack_required")
             self.assertFalse(preview.admission.host_admissible)
         self.assertNotIn("parameter_policy_config", preview.sidecars)
-        # The historical Step 6F first error retains priority for a missing
-        # actual model. Both the typed audit and the read-only asset check
-        # independently reject Start; do not weaken either gate.
+        # Start must still report the missing asset before staging anything.
         with patch.dict(
             execution.FULL_BF16_BACKEND_QUALIFICATIONS, {"sd3-lora": fake},
         ), self.assertRaisesRegex(ValueError, "existing absolute local"):
@@ -722,14 +711,11 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                 train_type="sd3-lora", effective_config=spec,
                 admission_intent=intent,
             )
-            self.assertEqual(snapshot.admission.status, "blocked")
-            self.assertIn(
-                "capability.backend.audit_required",
-                " ".join(snapshot.admission.runtime_blockers),
-            )
+            self.assertEqual(snapshot.admission.status, "ack_required")
+            self.assertIn("per-job", " ".join(snapshot.admission.runtime_blockers))
             with self.assertRaisesRegex(
                 ParameterPolicyTrainerRuntimeError,
-                "Late Direct Trainer Admission remains held: blocked",
+                "Late Direct Trainer Admission remains held: ack_required",
             ):
                 create_parameter_policy_session(
                     args=spec, train_type="sd3-lora", roots={},
@@ -738,10 +724,8 @@ class SD3C2AScopeContractTests(unittest.TestCase):
             scan.assert_not_called()
 
     def test_direct_trainer_r1_r2_production_namespace_reaches_parameter_scan(self):
-        # Retain this historical test ID for the pinned runtime-smoke workflow.
-        # After B3-C it must prove R1/R2 never *reach* parameter scan while
-        # SD3 source capability is unreviewed, even when a legacy release row
-        # claims qualified. Scope geometry remains tested independently.
+        # A forged release row never replaces consent. With consent, the
+        # ordinary R1/R2 path must revalidate assets before the live scan.
         if importlib.util.find_spec("torch") is None:
             self.skipTest("direct-trainer integration runs in pinned CPU runtime smoke")
         from mikazuki.direct_trainer_admission_intent import DirectTrainerAdmissionIntent
@@ -778,7 +762,7 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                 ), patch(
                     "mikazuki.parameter_policy_trainer.scan_parameter_roots",
                     side_effect=AssertionError(
-                        "unreviewed SD3 must never scan live parameter roots"
+                        "live scan reached"
                     ),
                 ) as scan:
                     snapshot = prepare_direct_trainer_admission(
@@ -786,14 +770,11 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                         train_type="sd3-lora", effective_config=spec,
                         admission_intent=intent,
                     )
-                    self.assertEqual(snapshot.admission.status, "blocked")
-                    self.assertIn(
-                        "capability.backend.audit_required",
-                        " ".join(snapshot.admission.runtime_blockers),
-                    )
+                    self.assertEqual(snapshot.admission.status, "ack_required")
+                    self.assertIn("per-job", " ".join(snapshot.admission.runtime_blockers))
                     with self.assertRaisesRegex(
                         ParameterPolicyTrainerRuntimeError,
-                        "Late Direct Trainer Admission remains held: blocked",
+                        "Late Direct Trainer Admission remains held: ack_required",
                     ):
                         create_parameter_policy_session(
                             args=argparse.Namespace(**spec),
@@ -801,6 +782,26 @@ class SD3C2AScopeContractTests(unittest.TestCase):
                             admission_snapshot=snapshot, admission_intent=intent,
                         )
                     scan.assert_not_called()
+
+                    confirmed = DirectTrainerAdmissionIntent(True)
+                    candidate = prepare_direct_trainer_admission(
+                        str(sidecar), train_type="sd3-lora", effective_config=spec,
+                        admission_intent=confirmed,
+                    )
+                    self.assertTrue(candidate.is_sd3_experiment)
+                    def create_session():
+                        return create_parameter_policy_session(
+                            args=argparse.Namespace(**spec), train_type="sd3-lora", roots={},
+                            admission_snapshot=candidate, admission_intent=confirmed,
+                        )
+
+                    with patch.object(sd3, "_read_safetensors_shape_index", side_effect=OSError):
+                        with self.assertRaisesRegex(ParameterPolicyTrainerRuntimeError, "audit failed"):
+                            create_session()
+                    scan.assert_not_called()
+                    with self.assertRaisesRegex(AssertionError, "live scan reached"):
+                        create_session()
+                    scan.assert_called_once()
 
     def test_actual_safetensors_header_reader_on_small_cpu_fixture(self):
         if (

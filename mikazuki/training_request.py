@@ -195,9 +195,8 @@ def prepare_request_config(
 ):
     """Compile effective Trainer config and request-scoped Host admission.
 
-    QG-2-A1 is *diagnostic only*: a per-job acknowledgement may change the
-    typed Host admission result, never the existing Step 6F Start gate.
-    A2/B must independently wire and audit API/Direct Trainer transport.
+    Only a per-job SD3 experiment may proceed through the independent
+    scope, asset and runtime guards with explicit Start consent.
     """
     del stamp
     if not isinstance(config, dict):
@@ -321,10 +320,11 @@ def prepare_request_config(
             if admission.status == "experimental_host_candidate":
                 prepared.admission_intent = admission_intent
 
-        # Defense in depth: the existing Step 6F and GPU hard gates MUST
-        # remain independent of the typed Host admission producer.  An
-        # experimental ack is still False in Step 6F until BOTH QG-2-A2 and
-        # QG-2-B are reviewed; it is not an authorization token.
+        # Step 6F recomputes eligibility independently of the UI classification.
+        sd3_experiment = (
+            prepared.train_type == "sd3-lora" and explicit_start_ack
+            and admission.status == "experimental_host_candidate"
+        )
         legacy_blockers = parameter_policy_runtime_blockers(
             policy,
             train_type=prepared.train_type,
@@ -333,6 +333,7 @@ def prepare_request_config(
             # Preview/Export are model-free; Start uses the original launch
             # intent (effective_launch is deliberately false for Components).
             require_assets=launch,
+            **({"experimental_ack": True} if sd3_experiment else {}),
         )
         gpu_blockers = parameter_policy_gpu_selection_blockers(prepared.gpu_ids)
         # Typed source errors must also appear in Preview's comprehensive
@@ -353,7 +354,7 @@ def prepare_request_config(
                     legacy_blockers[0] if legacy_blockers
                     else admission.runtime_blockers[0]
                 )
-            if admission.status == "experimental_host_candidate":
+            if admission.status == "experimental_host_candidate" and not sd3_experiment:
                 raise ValueError(
                     "QG-2-A2 and QG-2-B admission transport and Direct "
                     "Trainer verification are still HOLD; experimental "

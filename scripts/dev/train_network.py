@@ -560,7 +560,11 @@ class NetworkTrainer:
                 effective_config=initial_effective_config,
                 admission_intent=admission_intent,
             )
-            if admission_snapshot.admission.status in (
+            sd3_experiment = (
+                parameter_policy_train_type == "sd3-lora"
+                and admission_snapshot.is_sd3_experiment
+            )
+            if not sd3_experiment and admission_snapshot.admission.status in (
                 "blocked", "ack_required", "experimental_host_candidate"
             ):
                 raise ValueError(
@@ -568,7 +572,7 @@ class NetworkTrainer:
                     + admission_snapshot.admission.status
                     + "; " + "; ".join(admission_snapshot.admission.runtime_blockers)
                 )
-            if admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
+            if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
                 raise ValueError("Unsupported Direct Trainer early Admission status.")
         train_util.prepare_dataset_args(args, True)
         deepspeed_utils.prepare_deepspeed_args(args)
@@ -687,7 +691,11 @@ class NetworkTrainer:
                 effective_config=final_effective_config,
                 admission_intent=admission_intent,
             )
-            if admission_snapshot.admission.status in (
+            sd3_experiment = (
+                parameter_policy_train_type == "sd3-lora"
+                and admission_snapshot.is_sd3_experiment
+            )
+            if not sd3_experiment and admission_snapshot.admission.status in (
                 "blocked", "ack_required", "experimental_host_candidate"
             ):
                 raise ValueError(
@@ -695,7 +703,7 @@ class NetworkTrainer:
                     + admission_snapshot.admission.status
                     + "; " + "; ".join(admission_snapshot.admission.runtime_blockers)
                 )
-            if admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
+            if not sd3_experiment and admission_snapshot.admission.status not in ("inactive", "legacy_approved"):
                 raise ValueError("Unsupported Direct Trainer final Admission status.")
 
         # acceleratorを準備する
@@ -853,7 +861,9 @@ class NetworkTrainer:
                 raise ValueError(
                     "Direct Trainer Pre-Apply first-party Admission classification drift."
                 )
-            if pre_apply_snapshot.admission.status not in ("inactive", "legacy_approved"):
+            if pre_apply_snapshot.admission.status not in ("inactive", "legacy_approved") and not (
+                parameter_policy_train_type == "sd3-lora" and pre_apply_snapshot.is_sd3_experiment
+            ):
                 raise ValueError(
                     "Direct Trainer Pre-Apply Admission is held: "
                     + pre_apply_snapshot.admission.status
@@ -1616,6 +1626,7 @@ class NetworkTrainer:
                     torch.cuda.set_rng_state(gpu_rng_state)
             random.setstate(python_rng_state)
 
+        initial_global_step = global_step
         for epoch in range(epoch_to_start, num_train_epochs):
             accelerator.print(f"\nepoch {epoch+1}/{num_train_epochs}\n")
             current_epoch.value = epoch + 1
@@ -1668,6 +1679,10 @@ class NetworkTrainer:
 
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
+                        if parameter_policy_train_type == "sd3-lora" and args.full_bf16:
+                            count = parameter_policy_session.assert_sd3_full_bf16_gradients()
+                            if global_step == initial_global_step:
+                                accelerator.print(f"[DTS SD3 Full-BF16] {count} CUDA BF16 parameter/gradient pairs")
                         self.all_reduce_network(accelerator, network)  # sync DDP grad manually
                         if args.max_grad_norm != 0.0:
                             params_to_clip = (

@@ -62,7 +62,7 @@ def _registry_issue(
     *,
     subject: str,
     row: object,
-    required_id: str,
+    required_id: str | None,
 ) -> ReadinessIssue | None:
     """Read existing release metadata; it is never an execution authority."""
     if row is None:
@@ -295,11 +295,20 @@ def classify_component_full_bf16_readiness(
     # Source-audited production Host path is intentionally narrower than
     # registered baseline Component trainers.  An unreviewed true Full-BF16
     # backend is held for implementation audit regardless of release rows.
-    if normalized_backend not in _AUDITED_BACKENDS:
+    sd3_errors = []
+    if normalized_backend == "sd3-lora":
+        from mikazuki.sd3_full_bf16_scope import sd3_full_bf16_config_blockers
+
+        sd3_errors = sd3_full_bf16_config_blockers(canonical, effective_config)
+    if normalized_backend not in _AUDITED_BACKENDS and (
+        normalized_backend != "sd3-lora" or sd3_errors
+    ):
         hard.append(_issue(
             "capability.backend.audit_required",
-            "This backend true Full-BF16 Component execution contract has "
-            "not completed a source/optimizer-ownership audit.",
+            "; ".join(sd3_errors) if sd3_errors else (
+                "This backend true Full-BF16 Component execution contract has "
+                "not completed a source/optimizer-ownership audit."
+            ),
             "E03",
         ))
         capability_status = _combine_capability(
@@ -379,7 +388,7 @@ def classify_component_full_bf16_readiness(
     backend_warning = _registry_issue(
         subject="backend",
         row=FULL_BF16_BACKEND_QUALIFICATIONS.get(normalized_backend),
-        required_id=_BACKEND_EVIDENCE_IDS[normalized_backend],
+        required_id=_BACKEND_EVIDENCE_IDS.get(normalized_backend),
     )
     if backend_warning:
         warnings.append(backend_warning)
