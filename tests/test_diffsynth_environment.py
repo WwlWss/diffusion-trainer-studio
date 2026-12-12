@@ -76,7 +76,12 @@ class WorkerInstallTests(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             run.reset_mock()
             run.return_value.returncode = 0
-            installer.install(root)
+            with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as output, \
+                    patch.object(sys, "stdout", output), \
+                    patch.dict(os.environ, DTS_DIFFSYNTH_PYTHON="external-python"):
+                installer.install(root)
+                output.flush()
+                self.assertIn("DTS_DIFFSYNTH_PYTHON", output.buffer.getvalue().decode("utf-8"))
             verify, install, check, smoke = [c.args[0] for c in run.call_args_list]
             self.assertEqual(verify[0], python)
             self.assertEqual(install[:5], ["uv", "pip", "install", "--python", python])
@@ -168,6 +173,19 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             self.assertIn("-I", run.call_args.args[0])
             self.assertIn("--check-json", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["timeout"], 90)
+
+    def test_unreadable_worker_reports_a_safe_error(self):
+        from fastapi.testclient import TestClient
+        from mikazuki.app.application import app
+        python = Mock(spec=Path)
+        python.is_file.side_effect = PermissionError("private-directory")
+        with patch.object(env, "worker_python", return_value=python), \
+                patch.object(env, "_cached", None), patch.object(env.subprocess, "run") as run:
+            response = TestClient(app).get("/api/diffsynth/status?refresh=true")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["data"]["status"], "error")
+            self.assertNotIn("private-directory", response.text)
+            run.assert_not_called()
 
     def test_status_endpoint_is_read_only_and_cannot_set_interpreter(self):
         from fastapi.testclient import TestClient

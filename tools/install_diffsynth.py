@@ -40,6 +40,9 @@ def install(project: Path = ROOT) -> None:
     subprocess.run([uv, "pip", "check", "--python", python], check=True)
     subprocess.run([python, "-I", "-X", "utf8", ROOT / "scripts/diffsynth_train.py", "--check"], check=True)
     if os.environ.get("DTS_DIFFSYNTH_PYTHON"):
+        # Match the worker's UTF-8 diagnostics when Windows redirects the installer log.
+        if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8")
         print("注意：WebUI 设置了 DTS_DIFFSYNTH_PYTHON，将优先使用指定的 Python。")
 
 

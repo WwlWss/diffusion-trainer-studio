@@ -120,11 +120,11 @@ def check_worker(*, as_json: bool) -> int:
 
 
 def _inspect(python: Path) -> dict:
-    if not python.is_file():
-        if os.environ.get("DTS_DIFFSYNTH_PYTHON"):
-            return _result("missing", issues=["请检查 WebUI 的 DTS_DIFFSYNTH_PYTHON 设置。"])
-        return _result("missing")
     try:
+        if not python.is_file():
+            if os.environ.get("DTS_DIFFSYNTH_PYTHON"):
+                return _result("missing", issues=["请检查 WebUI 的 DTS_DIFFSYNTH_PYTHON 设置。"])
+            return _result("missing")
         proc = subprocess.run(
             [str(python), "-I", "-B", "-X", "utf8", str(ROOT / TRAINER), "--check-json"],
             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
