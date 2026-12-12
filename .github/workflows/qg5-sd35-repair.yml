@@ -1,0 +1,57 @@
+name: DTS QG-5 Component and SD3.5 regressions (CPU)
+
+on:
+  push:
+    branches:
+      - "feature/qg5-sd35-repair"
+  pull_request:
+    paths:
+      - ".github/workflows/qg5-sd35-repair.yml"
+      - "tests/qg5_*.py"
+      - "tests/test_sd3*.py"
+      - "tests/test_parameter_policy*.py"
+      - "mikazuki/**"
+      - "scripts/dev/**"
+      - "scripts/stable/**"
+      - "sd-scripts"
+      - "tools/apply_anima_parameter_policy_runtime_patch.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  component-cpu:
+    name: QG-5 CPU regression (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned CPU runtime
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.7.0"
+          python -m pip install "accelerate==1.6.0" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "bitsandbytes==0.46.0"
+          python -m pip check
+      - name: Check production entry points, SD3 admission and resume
+        run: python -B -m unittest -v tests.qg5_entries tests.qg5_sd35 tests.test_sd3_resume_cursor tests.test_sd3_ui_resume tests.test_sd3_full_bf16_scope tests.test_parameter_policy_qg3_sd35
+      - name: Check actual blockwise Nesterov values and reloaded state
+        run: python -B -m tests.qg5_optimizer --device cpu

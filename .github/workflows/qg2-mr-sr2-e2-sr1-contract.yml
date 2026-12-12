@@ -6,11 +6,15 @@ on:
       - main
       - "feature/qg2-sr1-closeout"
       - "feature/qg3-sd35-medium-full-bf16"
+      - "feature/qg5-sd35-repair"
       - "feature/qg2-mr-fsr-pr69-sr2b-ci-deps-red"
       - "feature/qualification-gate-qg1b3-qg2-admission-red"
     paths:
       - ".github/workflows/*.yml"
       - "tests/qg2*.py"
+      - "tests/qg5_*.py"
+      - "tests/test_sd3_resume_cursor.py"
+      - "tests/test_sd3_ui_resume.py"
       - "tests/test_parameter_policy*.py"
       - "tests/test_sd3_full_bf16_scope.py"
       - "tests/test_qg2_mr_sr2_ci_dependencies_red.py"
@@ -30,6 +34,9 @@ on:
     paths:
       - ".github/workflows/*.yml"
       - "tests/qg2*.py"
+      - "tests/qg5_*.py"
+      - "tests/test_sd3_resume_cursor.py"
+      - "tests/test_sd3_ui_resume.py"
       - "tests/test_parameter_policy*.py"
       - "tests/test_sd3_full_bf16_scope.py"
       - "tests/test_qg2_mr_sr2_ci_dependencies_red.py"
