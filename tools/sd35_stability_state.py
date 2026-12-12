@@ -188,6 +188,13 @@ def _rng(folder, seed):
     _require(len(cuda) == 1 and cuda[0].dtype == torch.uint8 and cuda[0].shape == (16,)
              and cuda[0].device.type == "cpu", "CUDA RNG")
     _equal(int.from_bytes(bytes(cuda[0][:8].tolist()), "little"), seed, "CUDA RNG seed")
+    # Exclude Python's global stream: Rich log formatting consumes it during save.
+    np_state = data["numpy_random_seed"]
+    return dict(
+        torch_cpu=hashlib.sha256(data["torch_manual_seed"].numpy().tobytes()).hexdigest(),
+        torch_cuda=hashlib.sha256(cuda[0].numpy().tobytes()).hexdigest(),
+        numpy=_signature([np_state[0], np_state[1].tolist(), *np_state[2:]]),
+    )
 
 
 def _model(folder, manifest, order, step, epoch, output_name, final):
@@ -298,8 +305,8 @@ def inspect_state(folder: Path, *, profile: str, step: int, epoch: int, batches:
         expected[field] = manifest[field]
     _equal(progress, expected, "policy progress / parent")
     _physical_state(folder, manifest, routes, step)
-    _rng(folder, seed)
+    rng = _rng(folder, seed)
     model = _model(folder, manifest, order, step, epoch, name, final)
-    return dict(**model, checkpoint_id=cid, resume_source_checkpoint_id=parent_id, step=step, epoch=epoch,
+    return dict(**model, rng=rng, checkpoint_id=cid, resume_source_checkpoint_id=parent_id, step=step, epoch=epoch,
                 order=order, manifest=manifest, optimizer_parameters={k: len(v) for k, v in routes.items()},
                 backend_qualification_eligible=False, production_qualification_mutated=False)

@@ -44,6 +44,15 @@ class StabilityPlanTests(unittest.TestCase):
             (data / "1.txt").write_text("new", encoding="utf-8")
             self.assertNotEqual(plan.expected_order(case, root)[0], signature)
 
+    def test_windows_replay_matches_trainer_string_sort(self):
+        from pathlib import PureWindowsPath
+        from unittest.mock import patch
+        paths = [PureWindowsPath("c:/data/" + x + ".jpg") for x in ("a", "D", "b", "C")]
+        with patch.object(Path, "rglob", return_value=paths), patch.object(
+                PureWindowsPath, "read_text", return_value="smoke", create=True):
+            _, samples = plan.expected_order(plan.matrix()[4], Path("root"))
+        self.assertEqual([p["key"] for p in samples[:4]], ["b.jpg", "a.jpg", "D.jpg", "C.jpg"])
+
     def test_trace_must_attest_actual_backend_and_all_inputs(self):
         case = plan.matrix()[2]
         sample = [dict(epoch=2, key="a")]

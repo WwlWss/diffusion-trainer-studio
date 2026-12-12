@@ -118,7 +118,8 @@ def worker_command(root, case, role, models):
 def expected_order(case, root):
     """Independently replay the two shuffles in each fixed-resolution epoch."""
     folder = root / "data" / case.dataset
-    paths = sorted(folder.rglob("*.jpg" if case.multi else "*.png"))
+    # train_util.glob_images sorts strings. WindowsPath sorts case-insensitively.
+    paths = sorted(folder.rglob("*.jpg" if case.multi else "*.png"), key=str)
     keys = paths if case.multi else paths * case.batches
     require(len(keys) == case.batches, "Invalid sample count")
     indices = list(range(len(keys)))

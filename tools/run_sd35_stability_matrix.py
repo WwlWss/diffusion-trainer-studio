@@ -200,10 +200,11 @@ def audit_case(root, plan, case):
             ids.add(row["checkpoint_id"])
             states[role + str(epoch)] = row
             require(row["manifest"] == states["A1"]["manifest"], "Inconsistent profile topology")
+            require(row["rng"] == states[f"A{epoch}"]["rng"], f"{case.name} {role} RNG state drift")
         final = inspect_state(folder / role / (case.output_name + "-state"), profile=case.profile,
                               step=case.boundary * 2, epoch=2, batches=case.batches, seed=case.seed,
                               policy_hash=policy_hash, parent_id=states["A1"]["checkpoint_id"] if resumed else None)
-        for field in ("source_commit", "base_model_sha256", "order", "manifest", "tensor_data_sha256"):
+        for field in ("source_commit", "base_model_sha256", "order", "manifest", "tensor_data_sha256", "rng"):
             require(final[field] == states[role + "2"][field], f"Final and step exports disagree: {field}")
         check_final_buffers(paths[role][1], folder / role / (case.output_name + "-state"))
         require(final["checkpoint_id"] not in ids, "Duplicate final state identifier")
@@ -245,7 +246,7 @@ def run_matrix(root, plan):
         if not target.exists():
             save(target, report)
         print(case.name, report["outcome"], flush=True)
-    verify_inputs(root, plan["head"])
+    require(verify_inputs(root, plan["head"]) == plan, "Plan changed during training")
 
 
 def review(root, plan):
