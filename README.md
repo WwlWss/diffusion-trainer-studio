@@ -65,6 +65,8 @@ Even with AdamW alone, component controls let you compare runs. Keep the dataset
 
 The default mode remains `standard`. See the [Component guide](docs/parameter-policy.md) for switching modes, importing configurations and resuming runs.
 
+**Experimental multi-GPU training** is available for [SDXL LoRA U-Net adapters](config/presets/component-sdxl-lora-ddp.toml) on one host. The preset uses Muon for attention and AdamW for feed-forward layers. Multi-GPU hardware validation is pending. DDP is off by default and saves LoRA weights only. See the [setup and hardware checks](docs/component-ddp.md).
+
 ## Multi-Caption
 
 One image can have both a natural-language description and a list of tags. **Each time training reads the image, DTS samples one caption group by weight and applies that group’s processing rules.** You can preserve sentence order while shuffling tags. To change the mix, edit the weights without duplicating images or rewriting captions.

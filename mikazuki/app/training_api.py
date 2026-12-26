@@ -359,6 +359,12 @@ async def create_toml_file(request: Request):
             # launch side effects. Validate model/assets/dataset first, then
             # materialize any staged Anima trainer and launch-only directories.
             validate_prepared_config(prepared, True, check_trainer=False)
+            if len(prepared.gpu_ids or ()) > 1:
+                from mikazuki.component_ddp import visible_devices
+                from mikazuki.gpu_runtime import validate_cuda_training_runtime
+
+                selected, _ = validate_cuda_training_runtime(prepared.gpu_ids)
+                visible_devices(selected, os.environ.get("CUDA_VISIBLE_DEVICES"))
             prepare_runtime_trainer(prepared)
             validate_prepared_trainer(prepared)
             materialize_anima_launch_side_effects(prepared.config, prepared.train_type)
@@ -382,6 +388,7 @@ async def create_toml_file(request: Request):
         page_train_type=str(page_type or prepared.train_type),
         run_id=run_id,
         admission_intent=prepared.admission_intent,
+        **({"component_ddp": True} if component_start and len(prepared.gpu_ids or ()) > 1 else {}),
     )
     if result.status == "success" and prepared.warnings:
         result.data = dict(result.data or {})

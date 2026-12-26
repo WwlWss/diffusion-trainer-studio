@@ -27,6 +27,7 @@ def run_prepared_train(
     page_train_type: str | None = None,
     run_id: str | None = None,
     admission_intent: RequestAdmissionIntent | None = None,
+    component_ddp: bool = False,
 ):
     """Start Accelerate without mutating trainer configuration again.
 
@@ -64,7 +65,13 @@ def run_prepared_train(
 
     try:
         selected_gpu_ids, gpu_names = validate_cuda_training_runtime(gpu_ids)
-    except RuntimeError as exc:
+        if component_ddp:
+            from mikazuki.component_ddp import EXPECTED_WORLD, enabled, visible_devices
+
+            if not enabled() or isolated:
+                raise ValueError("Experimental Component DDP is disabled for this launch.")
+            ddp_devices = visible_devices(selected_gpu_ids, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    except (RuntimeError, ValueError) as exc:
         log.error(f"GPU preflight failed / GPU 启动检查失败: {exc}")
         return APIResponse(status="error", message=str(exc))
 
@@ -108,13 +115,20 @@ def run_prepared_train(
     env["PYTHONWARNINGS"] = "ignore::FutureWarning,ignore::UserWarning"
 
     if selected_gpu_ids:
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(selected_gpu_ids)
+        env["CUDA_VISIBLE_DEVICES"] = ddp_devices if component_ddp else ",".join(selected_gpu_ids)
+        if component_ddp:
+            env[EXPECTED_WORLD] = str(len(selected_gpu_ids))
         log.info(f"Using GPU(s) / 使用 GPU: {selected_gpu_ids}")
         if not isolated and len(selected_gpu_ids) > 1:
             args[3:3] = ["--multi_gpu", "--num_processes", str(len(selected_gpu_ids))]
             if sys.platform == "win32":
                 env["USE_LIBUV"] = "0"
                 args[3:3] = ["--rdzv_backend", "c10d"]
+                if component_ddp:
+                    # The elastic parent creates TCPStore before workers can
+                    # disable libuv. Use a local rendezvous file on this host.
+                    args[3:3] = ["--rdzv_conf", "store_type=file"]
+                    env["TORCH_DISABLE_SHARE_RDZV_TCP_STORE"] = "1"
 
     task = tm.create_task(
         args,

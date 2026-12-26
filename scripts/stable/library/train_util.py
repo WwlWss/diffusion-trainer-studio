@@ -4706,8 +4706,21 @@ def prepare_accelerator(args: argparse.Namespace):
     if args.torch_compile:
         dynamo_backend = args.dynamo_backend
 
+    timeout = datetime.timedelta(minutes=args.ddp_timeout) if args.ddp_timeout else None
+    if (
+        os.name == "nt"
+        and str(getattr(args, "parameter_policy_config", "") or "").strip()
+        and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    ):
+        # The Windows CUDA wheels lack NCCL and libuv. Keep the legacy
+        # Accelerator setup for Standard and single-process Component runs.
+        process_group = InitProcessGroupKwargs(
+            backend="gloo", init_method="env://?use_libuv=False", timeout=timeout,
+        )
+    else:
+        process_group = InitProcessGroupKwargs(timeout=timeout) if timeout else None
     kwargs_handlers = (
-        InitProcessGroupKwargs(timeout=datetime.timedelta(minutes=args.ddp_timeout)) if args.ddp_timeout else None,
+        process_group,
         (
             DistributedDataParallelKwargs(
                 gradient_as_bucket_view=args.ddp_gradient_as_bucket_view, static_graph=args.ddp_static_graph

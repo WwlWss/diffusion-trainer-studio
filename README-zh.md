@@ -65,6 +65,8 @@ DTS 只把模型规则允许的隐藏层二维权重交给 Muon。LoRA 还会检
 
 默认模式仍为 `standard`。切换、导入和断点续训的限制见 [Component 使用指南](docs/parameter-policy.md)。
 
+**实验性多卡训练**目前只支持在同一台主机上训练 SDXL LoRA 的 U-Net 适配器。[混合优化器预设](config/presets/component-sdxl-lora-ddp.toml)对注意力层使用 Muon，对前馈层使用 AdamW。DDP 默认关闭，尚待多张实体 GPU 验收，仅保存 LoRA 权重。详见[启用方法与实机验收步骤](docs/component-ddp.md)。
+
 ## Multi-Caption 一图多提示词
 
 同一张图可以既有一句自然语言描述，又有一组逗号分隔的标签。**每次训练读到这张图时，DTS 按权重抽取一组文字，再应用该组的处理规则。** 这样可以保留句子的语序，同时让标签随机打乱。改抽取比例只需修改组权重，无需复制图片或重写标注。

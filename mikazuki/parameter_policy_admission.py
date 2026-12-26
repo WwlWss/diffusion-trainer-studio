@@ -254,6 +254,9 @@ def prepare_direct_trainer_admission(
     if not isinstance(detached_config, dict):
         raise TypeError("Effective training config must be a JSON mapping.")
     policy, policy_hash = load_parameter_policy_sidecar(policy_path)
+    from mikazuki.component_ddp import validate_direct_launch
+
+    validate_direct_launch(backend, policy, detached_config)
     config_hash = fingerprint_effective_training_config(detached_config)
     acknowledgement = admission_intent.experimental_full_bf16_ack
     if type(acknowledgement) is not bool:

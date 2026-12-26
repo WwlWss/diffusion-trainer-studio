@@ -367,7 +367,16 @@ def prepare_request_config(
             require_assets=launch,
             **({"experimental_ack": True} if sd3_experiment else {}),
         )
-        gpu_blockers = parameter_policy_gpu_selection_blockers(prepared.gpu_ids)
+        from mikazuki import component_ddp
+
+        if component_ddp.enabled() and prepared.gpu_ids and len(prepared.gpu_ids) > 1:
+            gpu_blockers = parameter_policy_gpu_selection_blockers(
+                prepared.gpu_ids, train_type=prepared.train_type, policy=policy,
+                effective_config=prepared.config,
+            )
+            prepared.warnings.append(component_ddp.WARNING)
+        else:
+            gpu_blockers = parameter_policy_gpu_selection_blockers(prepared.gpu_ids)
         # Typed source errors must also appear in Preview's comprehensive
         # runtime diagnostics. Preserve all old diagnostic ordering and
         # de-duplicate by exact text, never by searching for "pending".

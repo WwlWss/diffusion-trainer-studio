@@ -106,8 +106,10 @@ PARAMETER_POLICY_SEMANTIC_BLOCKER_FEATURES: Final[frozenset[str]] = frozenset(
 )
 
 
-def parameter_policy_gpu_selection_blockers(gpu_ids: object) -> list[str]:
-    """Fail closed on explicit multi-GPU Component launch until DDP is qualified."""
+def parameter_policy_gpu_selection_blockers(
+    gpu_ids: object, *, train_type=None, policy=None, effective_config=None,
+) -> list[str]:
+    """Only an opted-in, fully specified experimental job can use multiple GPUs."""
 
     if gpu_ids in (None, "", []):
         return []
@@ -116,16 +118,20 @@ def parameter_policy_gpu_selection_blockers(gpu_ids: object) -> list[str]:
             "Parameter Policy GPU selection must be a list/tuple when supplied."
         )
     normalized = [str(value).strip() for value in gpu_ids if str(value).strip()]
+    if len(gpu_ids) > 1 and len(normalized) != len(gpu_ids):
+        raise ValueError("Component DDP 不允许空 GPU 编号。")
     if len(set(normalized)) != len(normalized):
         raise ValueError(
             "Parameter Policy GPU selection contains duplicate device ids: "
             + ", ".join(normalized)
         )
     if len(normalized) > 1:
-        return [
-            "Component-wise v1 当前只开放单 GPU Start；显式多 GPU/DDP "
-            "尚未完成 CompositeOptimizer、checkpoint 与跨进程 ownership 验证。"
-        ]
+        from mikazuki.component_ddp import OPT_IN, config_blockers, visible_devices
+
+        if policy is None or effective_config is None:
+            return [f"Component 默认仅支持单 GPU；实验性多 GPU/DDP 需 {OPT_IN}=1 和受支持的训练配置。"]
+        visible_devices(normalized, None)
+        return config_blockers(train_type, policy, effective_config)
     return []
 
 

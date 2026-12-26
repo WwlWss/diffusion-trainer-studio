@@ -15,7 +15,7 @@ import os
 import uuid
 import weakref
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -558,6 +558,7 @@ class ParameterPolicyTrainerSession:
     resume_requested: bool = False
     _pending_resume_progress: dict[str, Any] | None = None
     _resume_source_checkpoint_id: str | None = None
+    ddp_world_size: int = field(default=1, init=False)
 
     @property
     def trainable_parameters(self) -> tuple[Any, ...]:
@@ -1003,6 +1004,11 @@ class ParameterPolicyTrainerSession:
         accelerator: object,
     ) -> None:
         if self.execution_contract is None:
+            processes = getattr(accelerator, "num_processes", 1)
+            if processes != self.ddp_world_size:
+                raise ParameterPolicyTrainerRuntimeError(
+                    "Component DDP requires a validated replica plan matching the process count."
+                )
             return
 
         num_processes = getattr(accelerator, "num_processes", None)

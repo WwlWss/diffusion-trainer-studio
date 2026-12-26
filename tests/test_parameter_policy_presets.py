@@ -33,6 +33,7 @@ CURATED = {
     "component-anima-finetune-muon.toml": ("anima-finetune", "anima-finetune"),
     "component-sdxl-finetune-split-lr.toml": ("sdxl-full", "sdxl-finetune"),
     "component-sdxl-lora-selective.toml": ("sdxl-lora", "sdxl-lora"),
+    "component-sdxl-lora-ddp.toml": ("sdxl-lora", "sdxl-lora"),
 }
 
 
@@ -148,6 +149,7 @@ class ParameterPolicyPresetTests(unittest.TestCase):
         for filename in (
             "component-flux-finetune-muon.toml",
             "component-anima-finetune-muon.toml",
+            "component-sdxl-lora-ddp.toml",
         ):
             with self.subTest(filename=filename):
                 _data, policy = self._normalized_policy(self._load(filename))

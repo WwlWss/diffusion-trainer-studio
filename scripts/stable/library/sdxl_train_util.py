@@ -137,6 +137,12 @@ def _load_target_model(
 def load_tokenizers(args: argparse.Namespace):
     logger.info("prepare tokenizers")
 
+    # This runs before Accelerate sets up the process group. Ranks may read a
+    # warm local cache but must not race to populate it or read partial files.
+    component_ddp = (
+        str(getattr(args, "parameter_policy_config", "") or "").strip()
+        and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    )
     original_paths = [TOKENIZER1_PATH, TOKENIZER2_PATH]
     tokeniers = []
     for i, original_path in enumerate(original_paths):
@@ -150,7 +156,7 @@ def load_tokenizers(args: argparse.Namespace):
         if tokenizer is None:
             tokenizer = CLIPTokenizer.from_pretrained(original_path)
 
-        if args.tokenizer_cache_dir and not os.path.exists(local_tokenizer_path):
+        if args.tokenizer_cache_dir and not component_ddp and not os.path.exists(local_tokenizer_path):
             logger.info(f"save Tokenizer to cache: {local_tokenizer_path}")
             tokenizer.save_pretrained(local_tokenizer_path)
 

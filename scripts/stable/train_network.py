@@ -318,6 +318,13 @@ class NetworkTrainer:
         # acceleratorを準備する
         logger.info("preparing accelerator")
         accelerator = train_util.prepare_accelerator(args)
+        component_ddp = False
+        if parameter_policy_requested:
+            from mikazuki.component_ddp import validate_accelerator
+
+            component_ddp = validate_accelerator(
+                accelerator, args=args, train_type=parameter_policy_train_type
+            )
         is_main_process = accelerator.is_main_process
 
         # mixed precisionに対応した型を用意しておき適宜castする
@@ -530,11 +537,20 @@ class NetworkTrainer:
         # dataloaderを準備する
         # DataLoaderのプロセス数：0 は persistent_workers が使えないので注意
         n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
+        loader_dataset = train_dataset_group
+        if component_ddp:
+            from library.dts_component_ddp import ShardedBucketDataset, ddp_scheduler_args, unpack_bucket
+
+            loader_dataset = ShardedBucketDataset(
+                train_dataset_group, current_epoch, current_step, seed=args.seed, rank=accelerator.process_index,
+            )
+            collator = unpack_bucket
 
         train_dataloader = torch.utils.data.DataLoader(
-            train_dataset_group,
+            loader_dataset,
             batch_size=1,
             shuffle=True,
+            generator=torch.Generator().manual_seed(args.seed) if component_ddp else None,
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
@@ -557,7 +573,7 @@ class NetworkTrainer:
             lr_scheduler = train_util.get_scheduler_fix(args, optimizer, accelerator.num_processes)
         else:
             scheduler_factory = parameter_policy_bridge.make_legacy_scheduler_factory(
-                args=args,
+                args=ddp_scheduler_args(args, accelerator.num_processes) if component_ddp else args,
                 get_scheduler_fix=train_util.get_scheduler_fix,
                 num_processes=accelerator.num_processes,
             )
@@ -600,7 +616,27 @@ class NetworkTrainer:
                 t_enc.text_model.embeddings.to(dtype=(weight_dtype if te_weight_dtype != weight_dtype else te_weight_dtype))
 
         # acceleratorがなんかよろしくやってくれるらしい / accelerator will do something good
-        if args.deepspeed:
+        if component_ddp:
+            from library.dts_component_ddp import prepare_adapter_ddp
+            from mikazuki.component_ddp import check_replica_plan
+
+            check_replica_plan(
+                accelerator, parameter_policy_session, network=network, args=args,
+                dataloader_length=len(train_dataloader),
+            )
+            if not train_unet or train_text_encoder:
+                raise ValueError("Component DDP requires U-Net-only adapter routing.")
+            training_model, optimizer, train_dataloader, lr_scheduler = prepare_adapter_ddp(
+                accelerator, unet, network, optimizer, train_dataloader, lr_scheduler
+            )
+            # The sampler has its own shared generator. Diffusion timesteps
+            # use CPU tensors, while noise and dropout run on the GPU.
+            torch.manual_seed((args.seed + accelerator.process_index) % (2 ** 64))
+            accelerator.print(
+                f"Experimental Component DDP: {accelerator.num_processes} GPUs, "
+                f"{torch.distributed.get_backend()}, U-Net LoRA"
+            )
+        elif args.deepspeed:
             ds_model = deepspeed_utils.prepare_deepspeed_model(
                 args,
                 unet=unet if train_unet else None,
@@ -953,6 +989,9 @@ class NetworkTrainer:
 
         if parameter_policy_session is not None:
             metadata.update(parameter_policy_session.model_metadata())
+        if component_ddp:
+            metadata["ss_dts_component_ddp_world_size"] = accelerator.num_processes
+            metadata["ss_dts_component_ddp_backend"] = torch.distributed.get_backend()
 
         metadata = {k: str(v) for k, v in metadata.items()}
 
@@ -1209,7 +1248,7 @@ class NetworkTrainer:
                         noise_pred = self.call_unet(
                             args,
                             accelerator,
-                            unet,
+                            training_model if component_ddp else unet,
                             noisy_latents.requires_grad_(train_unet),
                             timesteps,
                             text_encoder_conds,
@@ -1246,7 +1285,8 @@ class NetworkTrainer:
 
                     accelerator.backward(loss)
                     if accelerator.sync_gradients:
-                        self.all_reduce_network(accelerator, network)  # sync DDP grad manually
+                        if not component_ddp:
+                            self.all_reduce_network(accelerator, network)  # legacy manual sync
                         if args.max_grad_norm != 0.0:
                             params_to_clip = (
                                 parameter_policy_session.trainable_parameters
@@ -1291,7 +1331,10 @@ class NetworkTrainer:
                                 remove_model(remove_ckpt_name)
                     optimizer_train_fn()
 
-                current_loss = loss.detach().item()
+                logged_loss = loss.detach()
+                if component_ddp:
+                    logged_loss = accelerator.reduce(logged_loss, reduction="mean")
+                current_loss = logged_loss.item()
                 loss_recorder.add(epoch=epoch, step=step, loss=current_loss)
                 avr_loss: float = loss_recorder.moving_average
                 logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}

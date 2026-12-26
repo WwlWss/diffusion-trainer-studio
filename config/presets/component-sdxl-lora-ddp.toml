@@ -1,0 +1,55 @@
+[metadata]
+name = "Component：SDXL LoRA — Muon + AdamW（实验性 DDP）"
+version = "1.0"
+author = "Diffusion Trainer Studio"
+train_type = "sdxl-lora"
+description = "可单卡试跑。多卡需先设置 DTS_EXPERIMENTAL_COMPONENT_DDP=1，再在同一台主机上显式选择多张卡。仅保存 LoRA 权重。"
+
+[data]
+optimization_mode = "component"
+lora_target = "unet"
+network_module = "networks.lora"
+mixed_precision = "bf16"
+seed = 1337
+sdpa = true
+xformers = false
+gradient_checkpointing = false
+save_state = false
+enable_preview = false
+cache_latents_to_disk = false
+cache_text_encoder_outputs_to_disk = false
+
+[data.parameter_policy_profiles.muon]
+type = "Muon"
+
+[data.parameter_policy_profiles.muon.args]
+
+[data.parameter_policy_profiles.adamw]
+type = "AdamW"
+
+[data.parameter_policy_profiles.adamw.args]
+weight_decay = 0.0
+
+[data.parameter_policy_components."unet.attention.adapter"]
+train = true
+optimizer_profile = "muon"
+learning_rate = "1e-4"
+fallback_optimizer_profile = "adamw"
+fallback_learning_rate = "2.5e-5"
+
+[data.parameter_policy_components."unet.feed_forward.adapter"]
+train = true
+optimizer_profile = "adamw"
+learning_rate = "7.5e-5"
+
+[data.parameter_policy_components."unet.conv.adapter"]
+train = false
+
+[data.parameter_policy_components."unet.other.adapter"]
+train = false
+
+[data.parameter_policy_components."text_encoder_1.adapter"]
+train = false
+
+[data.parameter_policy_components."text_encoder_2.adapter"]
+train = false

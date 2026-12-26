@@ -127,6 +127,9 @@ DTS ships a deliberately small example set rather than ten redundant
   subcomponent and TE learning rates.
 - **SDXL LoRA — selective U-Net**: demonstrates component freeze plus different
   LRs for Attention and FFN adapters.
+- **SDXL LoRA — Muon + AdamW** uses separate optimizers for attention and
+  feed-forward adapters. It runs on a single GPU or with the gated
+  [experimental single-host DDP path](component-ddp.md).
 
 The numerical learning rates are examples, not universal recommendations.
 
