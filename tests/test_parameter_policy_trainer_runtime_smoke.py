@@ -129,13 +129,21 @@ class ParameterPolicyTrainerRuntimeSmokeTests(unittest.TestCase):
             self.assertIsNone(session.execution_contract)
             self.assertEqual(session.execution_root_refs, ())
 
-    def test_baseline_multi_process_requires_a_validated_replica_plan(self):
+    def test_baseline_execution_environment_is_noop_for_multi_process(self):
+        # SR1 tracks this case by its original ID across the Host/CPU split.
+        # A baseline session needs no extra execution-feature checks once
+        # check_replica_plan has established the matching world size.
         with tempfile.TemporaryDirectory() as temp_dir:
             policy_path = Path(temp_dir) / "policy.json"
             policy_path.write_text(json.dumps(_policy()), encoding="utf-8")
             _args, _model, _bias, session, _scheduler = self._build_runtime(policy_path)
+            accelerator = SimpleNamespace(num_processes=8)
             with self.assertRaisesRegex(ParameterPolicyTrainerRuntimeError, "replica plan"):
-                session.assert_execution_environment_contract(SimpleNamespace(num_processes=8))
+                session.assert_execution_environment_contract(accelerator)
+            with mock.patch.object(session, "ddp_world_size", 8):
+                session.assert_execution_environment_contract(accelerator)
+                with self.assertRaisesRegex(ParameterPolicyTrainerRuntimeError, "replica plan"):
+                    session.assert_execution_environment_contract(SimpleNamespace(num_processes=4))
 
     def test_full_bf16_multi_process_environment_fails_closed(self):
         with tempfile.TemporaryDirectory() as temp_dir:

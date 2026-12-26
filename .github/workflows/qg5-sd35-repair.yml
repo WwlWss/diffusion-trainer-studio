@@ -88,7 +88,8 @@ jobs:
           git rev-parse HEAD
           git rev-parse HEAD^{tree}
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.7.0"
-          python -m pip install "accelerate==1.6.0" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "Pillow==10.4.0" "bitsandbytes==0.46.0"
+          # Resolve Accelerate with DTS's Hub pin before installing the WebUI HTTP stack.
+          python -m pip install "accelerate==1.6.0" "huggingface-hub==0.34.3" "numpy==1.26.4" "schedulefree==1.4" "pytorch-optimizer==3.10.0" "safetensors==0.4.5" "Pillow==10.4.0" "bitsandbytes==0.46.0"
           python -m pip check
       - name: Check production entry points, SD3 admission and resume
         run: python -B -m unittest -v tests.qg5_entries tests.qg5_sd35 tests.test_sd3_resume_cursor tests.test_sd3_ui_resume tests.test_sd3_full_bf16_scope tests.test_parameter_policy_qg3_sd35
@@ -115,7 +116,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu "torchvision==0.22.0"
-          python -m pip install "transformers==4.54.1" "diffusers==0.32.1" "huggingface-hub==0.34.3" "imagesize==1.4.1" "voluptuous==0.15.2" "einops==0.7.0" "ftfy==6.3.1" "rich==14.1.0" "scipy==1.17.1"
+          python -m pip install "transformers==4.54.1" "diffusers==0.32.1" "imagesize==1.4.1" "voluptuous==0.15.2" "einops==0.7.0" "ftfy==6.3.1" "rich==14.1.0" "scipy==1.17.1"
           python -m pip check
       - name: Check Component DDP admission, launch, adapter routing and export
         run: >-
