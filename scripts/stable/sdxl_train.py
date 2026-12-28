@@ -99,14 +99,6 @@ def append_block_lr_to_logs(block_lrs, logs, lr_scheduler, optimizer_type):
     train_util.append_lr_to_logs_with_names(logs, lr_scheduler, optimizer_type, names)
 
 
-def _visit_requested(args):
-    return (
-        getattr(args, "visit_plan_config", None) is not None
-        or getattr(args, "visit_latent_cache_dir", None) is not None
-        or getattr(args, "dataset_source", None) == "visit_plan"
-    )
-
-
 def _validate_visit_plan(args, *, require_file=True):
     # A path-run script may only have scripts/stable on sys.path.
     root = str(Path(__file__).resolve().parents[2])
@@ -122,7 +114,11 @@ def _validate_visit_plan(args, *, require_file=True):
 def train(args):
     if "experimental_full_bf16_ack" in vars(args):
         raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
-    visit_requested = _visit_requested(args)
+    visit_requested = (
+        getattr(args, "visit_plan_config", None) is not None
+        or getattr(args, "visit_latent_cache_dir", None) is not None
+        or getattr(args, "dataset_source", None) == "visit_plan"
+    )
     if not visit_requested and getattr(args, "max_train_steps", None) is None:
         args.max_train_steps = 1600
     parameter_policy_requested = bool(
@@ -1203,7 +1199,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
-    if args.output_config and _visit_requested(args):
+    if args.output_config and (args.visit_plan_config is not None or args.visit_latent_cache_dir is not None):
         if not args.config_file:
             parser.error("--output_config requires --config_file")
         _validate_visit_plan(args, require_file=False)
