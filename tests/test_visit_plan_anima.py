@@ -46,7 +46,7 @@ class AnimaVisitPlanStagingTests(unittest.TestCase):
         regular_key = _cache_key(("qwen3_joint",))
         plan_key = _cache_key(("qwen3_joint", "visit_plan"))
         read_bytes = Path.read_bytes
-        for name in ("apply_anima_visit_plan_patch.py", "visit_plan_index.py", "visit_latent_cache.py"):
+        for name in ("apply_anima_visit_plan_patch.py", "visit_plan_runtime.py", "visit_plan_index.py", "visit_latent_cache.py"):
             def revised(path):
                 return read_bytes(path) + (b"# simulated change" if path.name == name else b"")
 
@@ -67,6 +67,25 @@ class AnimaVisitPlanStagingTests(unittest.TestCase):
             )
             self.assertEqual(runtime_features(cli), runtime_features(["--config_file", str(config)]))
             self.assertEqual(runtime_features(["--visit_plan_config", "plan.json"]), ("visit_plan",))
+
+    def test_refreshes_staged_dataset_without_touching_directory_training(self):
+        source = ROOT / "sd-scripts/library/dataset.py"
+        original = source.read_bytes()
+        self.assertNotIn(b"visit_flip", original)
+        with tempfile.TemporaryDirectory() as cache:
+            features = ("visit_plan",)
+            tree = materialize_anima_runtime_tree(features, cache_root=cache)
+            dataset = tree / "library/dataset.py"
+            patched = dataset.read_bytes()
+            self.assertIn(b'getattr(image_info, "visit_flip", None)', patched)
+            # Simulate a staged tree with current markers but an obsolete dataset.
+            dataset.write_bytes(original)
+            self.assertFalse(_is_valid_materialized_tree(tree, features))
+            self.assertEqual(materialize_anima_runtime_tree(features, cache_root=cache), tree)
+            self.assertEqual(dataset.read_bytes(), patched)
+            regular = materialize_anima_runtime_tree(("qwen3_joint",), cache_root=cache)
+            self.assertNotIn(b"visit_flip", (regular / "library/dataset.py").read_bytes())
+        self.assertEqual(source.read_bytes(), original)
 
     def test_composes_after_optimizer_and_qwen_staging(self):
         source = Path("sd-scripts/anima_train.py")

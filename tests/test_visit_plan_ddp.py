@@ -39,20 +39,29 @@ class _Module:
     BaseDataset = _Base
 
 
-def _sdxl_resume(root, rank, launch):
+def _flip_resume(root, rank, launch, backend, source):
     """The first resumed update includes a shared image and a rank with no local tail."""
     import hashlib
     import random
     import sys
     import torch
+    from unittest.mock import patch
     from accelerate import Accelerator
     from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
     from mikazuki.visit_plan_runtime import VisitRuntime
 
-    # These are isolated spawn workers. Use the actual stable cache and dataset.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/stable"))
-    from library import train_util
-    train_util.HIGH_VRAM = True
+    # One native library per spawn group. Keep tokenization and the VAE tiny.
+    sys.path.insert(0, str(source))
+    anima = backend == "anima-finetune"
+    if anima:
+        from library import accelerator_setup, dataset, strategy_anima, strategy_base
+        accelerator_setup.HIGH_VRAM = True
+        strategy_base.TokenizeStrategy.set_strategy(
+            SimpleNamespace(tokenize=lambda text: [torch.zeros(1, 77, dtype=torch.long)])
+        )
+    else:
+        from library import train_util as dataset
+        dataset.HIGH_VRAM = True
 
     class Posterior(torch.nn.Module):
         device, dtype = torch.device("cpu"), torch.float32
@@ -66,34 +75,55 @@ def _sdxl_resume(root, rank, launch):
             params = torch.cat([pixels, torch.zeros_like(pixels)], dim=1)
             return SimpleNamespace(latent_dist=DiagonalGaussianDistribution(params))
 
-    for disk in (False, True):
-        mode = "disk" if disk else "memory"
+        def encode_pixels_to_latents(self, images):
+            return images[:, :1, ::8, ::8].expand(-1, 16, -1, -1) * self.scale
+
+    vae = Posterior()
+    for mode in ("memory", "disk", "online"):
+        disk = mode == "disk"
+        cached = mode != "online"
         checkpoint = root / f"state-{mode}"
         restart = launch == "restart"
-        args = SimpleNamespace(**config(root / "plan.json"), cache_latents=True, cache_latents_to_disk=disk,
+        args = SimpleNamespace(**config(root / "plan.json"), cache_latents=cached, cache_latents_to_disk=disk,
                                output_dir=str(root), flip_aug=True, resume=str(checkpoint) if restart else None)
-        visit = VisitRuntime(args, "sdxl-finetune", dataset_module=train_util,
+        visit = VisitRuntime(args, backend, dataset_module=dataset,
                              tokenizer=SimpleNamespace(model_max_length=77))
-        visit.dataset.base.get_input_ids = lambda *args: torch.zeros(1, 77, dtype=torch.long)
         accelerator = Accelerator(cpu=True, gradient_accumulation_steps=2)
         random.seed(24 + rank)
         torch.manual_seed(110 + rank)
         model = torch.nn.Linear(1, 1, bias=False)
         model, opt = accelerator.prepare(model, torch.optim.SGD(model.parameters(), lr=0.01))
         before, python_before = torch.get_rng_state(), random.getstate()
-        visit.dataset.cache_latents(Posterior(), 2, disk)
+        if anima:
+            cache = strategy_anima.AnimaLatentsCachingStrategy(disk, 2, False) if cached else None
+            with patch.object(strategy_base.LatentsCachingStrategy, "get_strategy", return_value=cache):
+                if cached:
+                    visit.dataset.new_cache_latents(vae, accelerator)
+                else:
+                    visit.dataset.set_current_strategies()
+        else:
+            visit.dataset.base.get_input_ids = lambda *args: torch.zeros(1, 77, dtype=torch.long)
+            if cached:
+                visit.dataset.cache_latents(vae, 2, disk)
         unchanged = torch.equal(before, torch.get_rng_state()) and python_before == random.getstate()
-        stats = visit.dataset.cache_stats
+        stats = visit.dataset.cache_stats if cached else None
         if restart:
             # In the trainer the precomputed tensors already exist at load_state.
             accelerator.load_state(str(checkpoint))
+            # Simulate a fresh input worker's Python RNG without nesting more
+            # processes inside Gloo. Keep the restored PyTorch training RNG.
+            random.seed(701 + rank)
         batches = []
         for batch in visit.dataloader(accelerator):
             with visit.accumulate(accelerator, batch, model):
-                latents = batch["latents"]
+                inputs = batch["latents"] if cached else batch["images"]
                 batches.append([batch["visit_ids"], batch["captions"], batch["flippeds"],
-                                [hashlib.sha256(row.numpy()).hexdigest() for row in latents]])
-                prediction = model(latents.flatten(1).mean(1, keepdim=True))
+                                [hashlib.sha256(row.numpy().tobytes()).hexdigest() for row in inputs]])
+                latents = inputs
+                if not cached:
+                    latents = vae.encode_pixels_to_latents(inputs) if anima else vae.encode(inputs).latent_dist.sample()
+                # An average over the whole image would hide horizontal flips.
+                prediction = model(latents[..., :4].flatten(1).mean(1, keepdim=True))
                 error = prediction - torch.randn_like(prediction)
                 accelerator.backward(visit.loss(error.square(), batch))
                 if accelerator.sync_gradients:
@@ -117,7 +147,7 @@ def _sdxl_resume(root, rank, launch):
         accelerator.free_memory()
 
 
-def _rank(rank, folder, launch, sdxl=False):
+def _rank(rank, folder, launch, backend=None, source=None):
     from datetime import timedelta
     import torch
     import torch.distributed as dist
@@ -132,8 +162,8 @@ def _rank(rank, folder, launch, sdxl=False):
     dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=80),
                             init_method=(root/("rendezvous-"+launch)).as_uri())
     try:
-        if sdxl:
-            _sdxl_resume(root, rank, launch)
+        if backend:
+            _flip_resume(root, rank, launch, backend, source)
             return
         for accum in (1, 2, 3):
             args = SimpleNamespace(**(config(root/"plan.json") | {"gradient_accumulation_steps":accum}))
@@ -307,44 +337,61 @@ class GlooCoverage(unittest.TestCase):
                     counts.update(tuple(key) for step in full for key in step[3])
                 self.assertEqual(counts,Counter((c,p) for c,n in enumerate((13,9),1) for p in range(n)))
 
-    @unittest.skipUnless(
-        all(importlib.util.find_spec(name) for name in ("transformers", "diffusers", "voluptuous", "toml")),
-        "Install the SDXL trainer dependencies for this CPU integration test.",
-    )
     def test_sdxl_cached_resume_on_uneven_tail(self):
+        self._check_flip_resume("sdxl-finetune")
+
+    def test_anima_resume_on_uneven_tail(self):
+        self._check_flip_resume("anima-finetune")
+
+    def _check_flip_resume(self, backend):
         import torch
+        if not all(importlib.util.find_spec(name) for name in ("transformers", "diffusers", "voluptuous", "toml")):
+            self.skipTest("Install the trainer dependencies for this CPU integration test.")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            if backend == "anima-finetune":
+                from mikazuki.anima_runtime import materialize_anima_runtime_tree
+                source = materialize_anima_runtime_tree(("visit_plan",), cache_root=root / "stage")
+            else:
+                source = Path(__file__).resolve().parents[1] / "scripts/stable"
             for i in range(4):
-                Image.new("RGB", (64, 64), (50 * i, 0, 0)).save(root / f"{i}.png")
+                image = Image.new("RGB", (64, 64), (30 * i, 0, 0))
+                image.paste((200 + i, 0, 0), (0, 0, 32, 64))
+                image.save(root / f"{i}.png")
             rows = [dict(cycle=c, pos=p, root="a", image=f"{i}.png", caption=f"tag, {c}-{p}")
                     for c, images in enumerate(((0, 1, 2, 0), (1, 1, 2, 3, 1)), 1)
                     for p, i in enumerate(images)]
             write(root, rows, dict(format="dts.visit_plan", version=1, roots={"a": "."},
                                    source_variant="1024", cycle_counts=[4, 5], visits="visits.jsonl"))
             for launch in ("continuous", "restart"):
-                torch.multiprocessing.spawn(_rank, args=(tmp, launch, True), nprocs=2, join=True)
-            gradients = set()
+                torch.multiprocessing.spawn(_rank, args=(tmp, launch, backend, source), nprocs=2, join=True)
+            updates = {}
             for rank in range(2):
                 reference = None
-                for mode in ("memory", "disk"):
+                for mode in ("memory", "disk", "online"):
                     with self.subTest(rank=rank, cache=mode):
                         full, restart = [json.loads((root / f"{run}-{rank}-{mode}.json").read_text())
                                          for run in ("continuous", "restart")]
-                        self.assertEqual(full.pop("stats")["encoded"], 4)
-                        hits = 2 if mode == "disk" else 0
-                        self.assertEqual(restart.pop("stats"), dict(assets=3, hits=hits, encoded=3 - hits, invalid=0))
+                        if mode != "online":
+                            self.assertEqual(full.pop("stats")["encoded"], 4)
+                            hits = 2 if mode == "disk" else 0
+                            self.assertEqual(restart.pop("stats"), dict(assets=3, hits=hits, encoded=3 - hits, invalid=0))
                         self.assertEqual(len(full["batches"]), 2)
                         self.assertEqual(any(None in b[0] for b in full["batches"]), bool(rank))
-                        self.assertEqual(full["grad"], restart["grad"])
+                        update = (full["grad"], full["weight"])
+                        self.assertEqual(update, (restart["grad"], restart["weight"]))
                         self.assertEqual(full, restart)
                         self.assertTrue(restart["unchanged"])
-                        gradients.add(full["grad"])
+                        self.assertEqual(updates.setdefault(mode, update), update)
                         if reference is None:
                             reference = full
-                        else:
+                        elif mode == "disk":
                             self.assertEqual(reference, full)
-            self.assertEqual(len(gradients), 1)
+                        else:
+                            self.assertEqual([b[:3] for b in reference["batches"]], [b[:3] for b in full["batches"]])
+                            if backend == "anima-finetune":
+                                # The online Anima encoder uses the same deterministic mode.
+                                self.assertEqual((reference["grad"], reference["weight"]), update)
 
 
 if __name__=="__main__":

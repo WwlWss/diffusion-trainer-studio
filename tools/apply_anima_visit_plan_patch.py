@@ -328,11 +328,25 @@ def patch_args(text: str) -> str:
     return text.replace(anchor, anchor + '        "visit_plan_config",\n        "visit_latent_cache_dir",\n')
 
 
+_VISIT_FLIP = '''            flipped = getattr(image_info, "visit_flip", None)
+            if flipped is None:
+                flipped = subset.flip_aug and random.random() < 0.5
+'''
+
+
+def patch_dataset(text: str) -> str:
+    # Select the native image, latent and mask together before any crop metadata
+    # is assembled. Directory training uses the unmodified pinned source.
+    anchor = "            flipped = subset.flip_aug and random.random() < 0.5  # not flipped or flipped with 50% chance\n"
+    return replace_once(text, anchor, _VISIT_FLIP, "Anima Visit Plan per-visit flip")
+
+
 def patch_files(root: Path) -> dict[Path, str]:
     patchers = {
         root / "anima_train.py": patch_anima_train,
         root / "library/checkpoint_io.py": patch_checkpoint_io,
         root / "library/args.py": patch_args,
+        root / "library/dataset.py": patch_dataset,
     }
     return {path: patch(path.read_text(encoding="utf-8-sig")) for path, patch in patchers.items()}
 
@@ -347,6 +361,7 @@ def has_capability(root: Path) -> bool:
         ),
         "library/checkpoint_io.py": ("visit.save_state(accelerator, state_dir)",),
         "library/args.py": ('"visit_plan_config"', '"visit_latent_cache_dir"'),
+        "library/dataset.py": (_VISIT_FLIP,),
     }
     for filename, markers in required.items():
         path = root / filename

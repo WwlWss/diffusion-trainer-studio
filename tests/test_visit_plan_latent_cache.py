@@ -74,8 +74,8 @@ class PersistentLatents(unittest.TestCase):
                                             visit_latent_cache_dir=str(self.shared),
                                             train_batch_size=1, gradient_accumulation_steps=1)
 
-    def runtime(self, **opts):
-        rt = VisitRuntime(SimpleNamespace(**(self.cfg | opts)), "sdxl-finetune", dataset_module=_Module)
+    def runtime(self, backend="sdxl-finetune", **opts):
+        rt = VisitRuntime(SimpleNamespace(**(self.cfg | opts)), backend, dataset_module=_Module)
         self.addCleanup(rt.plan.close)
         return rt
 
@@ -216,6 +216,48 @@ class PersistentLatents(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(ValueError, "SDXL latent sampling.*original trainer.*weights only"):
                         self.runtime(resume=folder, **opts)
+
+    def test_legacy_flip_policy_and_unknown_versions(self):
+        acc = AcceleratorStub()
+        for model in ("anima", "sdxl"):
+            for mode in ("online", "memory", "disk"):
+                disk = mode == "disk"
+                cached_sdxl = model == "sdxl" and mode != "online"
+                opts = dict(backend=model + "-finetune", cache_latents=mode != "online",
+                            cache_latents_to_disk=disk, visit_latent_cache_dir=None, output_dir=str(self.root))
+                for flip in (False, True):
+                    with self.subTest(model=model, mode=mode, flip=flip):
+                        run = self.runtime(flip_aug=flip, **opts)
+                        if cached_sdxl:
+                            self.model.calls = []
+                            run.dataset.cache_latents(self.model, 1, disk)
+                        run._observed = 1
+                        run.commit({"visit_batch": 0}, acc)
+                        folder = self.root / f"{model}-{mode}-{flip}"
+                        run.save_state(acc, folder)
+                        state = folder / STATE_FILE
+                        record = json.loads(state.read_text(encoding="utf-8"))
+                        self.assertEqual(self.runtime(resume=folder, flip_aug=flip, **opts).progress(), run.progress())
+                        if not flip:
+                            self.assertNotIn("visit_flip_policy", record)
+                            continue
+                        self.assertEqual(record["visit_flip_policy"], model + "-flip-v1")
+                        for marker in (None, "future-flip"):
+                            record.pop("progress_sha256")
+                            record.pop("visit_flip_policy", None)
+                            if marker:
+                                record["visit_flip_policy"] = marker
+                            record["progress_sha256"] = fingerprint(record)
+                            state.write_text(json.dumps(record), encoding="utf-8")
+                            if cached_sdxl and marker is None:
+                                # ad8af23 already used sdxl-flip-v1. Only normalize in memory.
+                                resumed = self.runtime(resume=folder, flip_aug=True, **opts)
+                                self.assertEqual(resumed.progress(), run.progress())
+                                self.assertEqual(json.loads(state.read_text(encoding="utf-8")), record)
+                            else:
+                                with patch("mikazuki.visit_plan_runtime.VisitPlan", side_effect=AssertionError("scanned plan")):
+                                    with self.assertRaisesRegex(ValueError, "horizontal flip policy.*weights only"):
+                                        self.runtime(resume=folder, flip_aug=True, **opts)
 
     def test_malformed_encodes_never_published(self):
         for bad in (dict(latents=np.zeros((1, 8, 8), np.float32)),

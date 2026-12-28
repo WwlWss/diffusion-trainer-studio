@@ -68,6 +68,8 @@ jobs:
           python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-plan.toml --backend sdxl-finetune --world-size 2
       - name: Verify two-rank losses, restart and unique ownership with Gloo
         run: python -m unittest tests.test_visit_plan_ddp -v
+      - name: Verify per-visit images, latents and masks across worker restarts
+        run: python -m unittest tests.test_visit_plan_flip -v
       - name: Run the staged Anima entry point
         run: python -m unittest tests.test_visit_plan_anima -v
       - name: Run the stable SDXL entry point

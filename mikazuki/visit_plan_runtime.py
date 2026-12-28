@@ -20,6 +20,7 @@ from .visit_latent_cache import FORMAT, LatentStore, cache_root, encoder_identit
 STATE_FILE = "dts_visit_progress.json"
 SDXL_CACHED = "per-image-v1"
 SDXL_ONLINE = "online-v1"
+FLIP_POLICIES = {"anima-finetune": "anima-flip-v1", "sdxl-finetune": "sdxl-flip-v1"}
 
 
 def _sdxl_sampling(backend, config):
@@ -58,6 +59,7 @@ class VisitDataset(torch.utils.data.Dataset):
         self.subset = SimpleNamespace(custom_attributes={}, face_crop_aug_range=None,
                                       **{k: bool(getattr(args, k, False)) for k in
                                          ("flip_aug", "alpha_mask", "color_aug", "random_crop")})
+        self.flip_policy = FLIP_POLICIES[backend] if self.subset.flip_aug else None
         self.base.subsets = [self.subset]
         self.base.batch_size = self.batch_size
         self.base.bucket_reso_steps = schedule.buckets.stride
@@ -261,11 +263,11 @@ class VisitDataset(torch.utils.data.Dataset):
         visits = [self.plan[i] for i in indices]
         keys = list(range(len(visits)))
         view.image_data = {k: self._info(i, v) for k, i, v in zip(keys, indices, visits)}
-        if self.sdxl_sampling == SDXL_CACHED and self.subset.flip_aug:
+        if self.flip_policy:
             # A new loader after resume has a different worker RNG position.
             # Pick a side per visit, not per worker or per cached image.
             for k, visit in zip(keys, visits):
-                digest = fingerprint(["sdxl-flip-v1", self.schedule.seed, visit.id])
+                digest = fingerprint([self.flip_policy, self.schedule.seed, visit.id])
                 view.image_data[k].visit_flip = int(digest[:2], 16) < 128
         view.image_to_subset = dict.fromkeys(keys, self.subset)
         view.bucket_manager = SimpleNamespace(buckets=[keys])
@@ -275,6 +277,9 @@ class VisitDataset(torch.utils.data.Dataset):
         except Exception as exc:
             raise RuntimeError(f"Visit Plan: error loading {[v.id for v in visits]}: {exc}") from exc
         _require(batch["captions"] == [v.caption for v in visits], "trainer changed the scheduled caption")
+        if self.flip_policy:
+            _require(batch.get("flippeds") == [view.image_data[k].visit_flip for k in keys],
+                     "trainer did not honor the scheduled horizontal flip; refresh the Visit Plan runtime")
         batch["visit_ids"] = [None if placeholder else v.id for v in visits]
         batch["visit_batch"] = batch_number
         batch["visit_valid"] = 0 if placeholder else len(visits)
@@ -300,10 +305,11 @@ class VisitRuntime:
     def __init__(self, args, backend, *, dataset_module, tokenizer=None):
         config = vars(args)
         validate_config(config, backend)
-        # Reject ambiguous SDXL states before indexing a potentially huge plan.
+        # Reject incompatible augmentation or sampling before indexing a potentially huge plan.
         folder = Path(args.resume) if getattr(args, "resume", None) else None
         if folder is not None:
-            saved = self._read_progress(folder, _sdxl_sampling(backend, config))
+            policy = FLIP_POLICIES[backend] if config.get("flip_aug") else None
+            saved = self._read_progress(folder, _sdxl_sampling(backend, config), policy)
         self.plan = VisitPlan(args.visit_plan_config)
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
@@ -400,6 +406,8 @@ class VisitRuntime:
                      next_batch=self.next_batch, committed_visits=sch.starts[self.next_batch],
                      consumed_windows=self.consumed_windows, global_step=self.global_step,
                      remaining_visits=len(self.plan) - sch.starts[self.next_batch])
+        if self.dataset.flip_policy:
+            state["visit_flip_policy"] = self.dataset.flip_policy
         if self.dataset.sdxl_sampling:
             state["sdxl_latent_sampling"] = self.dataset.sdxl_sampling
             if self.dataset.sdxl_sampling == SDXL_CACHED:
@@ -407,7 +415,7 @@ class VisitRuntime:
         return state
 
     @staticmethod
-    def _read_progress(folder, sampling):
+    def _read_progress(folder, sampling, flip_policy):
         progress = folder / STATE_FILE
         _require(progress.is_file(), f"missing {STATE_FILE}; load weights only to start a new run")
         data = json.loads(progress.read_text(encoding="utf-8"))
@@ -423,6 +431,13 @@ class VisitRuntime:
                 encoder = data.get("sdxl_latent_encoder")
                 _require(isinstance(encoder, str) and len(encoder) == 64 and all(c in "0123456789abcdef" for c in encoder),
                          "missing or invalid SDXL latent encoder identity")
+        if flip_policy and sampling == SDXL_CACHED and "visit_flip_policy" not in data:
+            # ad8af23 already selected SDXL cached views by visit ID. Normalize
+            # that known format in memory only, after checking its checksum.
+            data["visit_flip_policy"] = "sdxl-flip-v1"
+        _require(data.get("visit_flip_policy") == flip_policy,
+                 "horizontal flip policy missing or changed; exact resume cannot be guaranteed. "
+                 "Use the original trainer and settings or load weights only to start a new run")
         return data
 
     def _restore(self, folder, data):
