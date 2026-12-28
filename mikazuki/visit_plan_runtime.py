@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import uuid
 
@@ -261,7 +262,11 @@ class VisitRuntime:
         with contextlib.ExitStack() as stack:
             if not sync:
                 for model in models:
-                    stack.enter_context(accelerator.no_sync(model))
+                    # DDP's static reducer needs backward hooks on the first
+                    # microbatch. Average each microbatch in this mode, while
+                    # Accelerate still gates optimizer steps on the window end.
+                    if not getattr(model, "static_graph", False):
+                        stack.enter_context(accelerator.no_sync(model))
             yield
         self._observed += 1
 
@@ -304,7 +309,7 @@ class VisitRuntime:
             raise ValueError(f"Visit Plan: schedule changed: {', '.join(changed)}")
         inventory = data.pop("state_files", None)
         _require(inventory and inventory == _state_inventory(folder), "incomplete trainer state")
-        self._check_rng(inventory)
+        self._check_saved_files(inventory)
         for key in ("consumed_windows", "global_step", "next_batch"):
             _require(type(data.get(key)) is int, f"invalid state field {key}")
             setattr(self, key, data[key])
@@ -313,27 +318,62 @@ class VisitRuntime:
                  "invalid update boundary")
         _require(fingerprint(data) == fingerprint(self.progress()), "inconsistent Visit Plan state")
 
-    def _check_rng(self, inventory):
+    def _check_saved_files(self, inventory, accelerator=None):
+        # A checksum of the files that happened to be written cannot detect a
+        # missing writer. Even a finished resume needs a model and optimizer.
+        from accelerate.utils import SAFE_MODEL_NAME, OPTIMIZER_NAME, SCHEDULER_NAME, SCALER_NAME
+
         for rank in range(self.world_size):
-            _require(f"random_states_{rank}.pkl" in inventory, f"missing RNG state for rank {rank}")
+            name = f"random_states_{rank}.pkl"
+            _require(name in inventory, f"missing RNG state for rank {rank}: {name}")
+        for name, (size, _) in inventory.items():
+            _require(size > 0, f"empty trainer state: {name}")
+
+        # At save time also check every object registered with Accelerate.
+        for objects, stem, extension, minimum in (
+            ("_models", SAFE_MODEL_NAME, ".safetensors", 1),
+            ("_optimizers", OPTIMIZER_NAME, ".bin", 1),
+            ("_schedulers", SCHEDULER_NAME, ".bin", 0),
+        ):
+            for i in range(max(minimum, len(getattr(accelerator, objects, ())))):
+                suffix = f"_{i}" if i else ""
+                name = f"{stem}{suffix}{extension}"
+                _require(name in inventory, f"missing trainer state: {name}")
+        if getattr(accelerator, "scaler", None) is not None:
+            _require(SCALER_NAME in inventory, f"missing trainer state: {SCALER_NAME}")
 
     def save_state(self, accelerator, state_dir):
         from accelerate.utils import broadcast_object_list
         self.verify_ranks(accelerator)
-        _require(self._observed == self.next_batch, "save deferred until the update boundary")
         path = Path(state_dir)
         tmp_name = [str(path.with_name("." + path.name + "-" + uuid.uuid4().hex)) if self.rank == 0 else None]
         if self.world_size > 1:
             broadcast_object_list(tmp_name, from_process=0)
         tmp = Path(tmp_name[0])
-        _require(not path.exists(), f"refusing to overwrite existing state {path}")
-        accelerator.save_state(str(tmp))
-        accelerator.wait_for_everyone()
-        status = [None]
-        if self.rank == 0:
+        # A barrier would strand other ranks if one writer raised an exception.
+        # Exchange outcomes instead, before rank zero reads any files.
+        error = None
+        try:
+            _require(self._observed == self.next_batch, "save deferred until the update boundary")
+            _require(not path.exists(), f"refusing to overwrite existing state {path}")
+            writer = accelerator
+            if self.rank and getattr(accelerator, "scaler", None) is not None:
+                # Accelerate 1.6 writes scaler.pt unconditionally. Suppress the
+                # duplicate write on a shallow view, keeping the live AMP scaler
+                # and all registered save hooks and per-rank RNG writers intact.
+                writer = copy(accelerator)
+                writer.scaler = None
+            writer.save_state(str(tmp))
+        except Exception as exc:
+            error = f"rank {self.rank}: {exc}"
+        errors = [error] * self.world_size
+        if self.world_size > 1:
+            torch.distributed.all_gather_object(errors, error)
+        status = [next((e for e in errors if e), None)]
+        if self.rank == 0 and not status[0]:
             try:
                 inventory = _state_inventory(tmp)
-                self._check_rng(inventory)
+                self._check_saved_files(inventory, accelerator)
                 state = dict(self.progress(), state_files=inventory)
                 state["progress_sha256"] = fingerprint(state)
                 (tmp / STATE_FILE).write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -342,4 +382,6 @@ class VisitRuntime:
                 status[0] = str(exc)
         if self.world_size > 1:
             broadcast_object_list(status, from_process=0)
+        if self.rank == 0 and status[0] is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
         _require(status[0] is None, f"cannot publish complete state: {status[0]}")

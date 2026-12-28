@@ -41,7 +41,7 @@ def _rank(rank, folder, launch):
     import torch.distributed as dist
     from accelerate import Accelerator
     from mikazuki.visit_plan_runtime import VisitRuntime
-    from accelerate.utils import GradientAccumulationPlugin
+    from accelerate.utils import DistributedDataParallelKwargs, GradientAccumulationPlugin
     os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2",
                       MASTER_ADDR="127.0.0.1", MASTER_PORT="29509", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       USE_LIBUV="0", ACCELERATE_USE_CPU="true")
@@ -50,13 +50,14 @@ def _rank(rank, folder, launch):
     dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=80),
                             init_method=(root/("rendezvous-"+launch)).as_uri())
     try:
-        for accum in (1, 2):
+        for accum in (1, 2, 3):
             args = SimpleNamespace(**(config(root/"plan.json") | {"gradient_accumulation_steps":accum}))
             if launch == "restart":
                 args.resume = str(root/f"state-{accum}")
             visit = VisitRuntime(args, "anima-finetune", dataset_module=_Module)
             plugin = GradientAccumulationPlugin(num_steps=accum)
-            accelerator = Accelerator(cpu=True, gradient_accumulation_plugin=plugin)
+            ddp = DistributedDataParallelKwargs(static_graph=accum == 3)
+            accelerator = Accelerator(cpu=True, gradient_accumulation_plugin=plugin, kwargs_handlers=[ddp])
             if launch == "continuous" and accum == 1:
                 # Exactly one rank warms each image. All ranks must see all
                 # resulting latent files before handing the loader to workers.
@@ -75,7 +76,10 @@ def _rank(rank, folder, launch):
             model = torch.nn.Linear(1, 1, bias=False)
             model.weight.data.fill_(1.0)
             opt = torch.optim.SGD(model.parameters(), lr=0.01)
-            model, opt = accelerator.prepare(model, opt)
+            scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.9)
+            model, opt, scheduler = accelerator.prepare(model, opt, scheduler)
+            scheduler.split_batches = True
+            torch.manual_seed(1234 + rank)
             if launch == "restart":
                 accelerator.load_state(args.resume)
             # Matching row counts are insufficient if a different image or
@@ -91,6 +95,43 @@ def _rank(rank, folder, launch):
             else:
                 raise AssertionError("rank divergence was ignored")
             visit.schedule.fingerprint = saved
+            if launch == "continuous" and accum == 1:
+                from unittest.mock import patch
+
+                def fail_one_writer(name):
+                    if rank:
+                        raise OSError("synthetic rank-local disk error")
+                    save(name)
+
+                save = accelerator.save_state
+                failed = root / "failed-save"
+                with patch.object(accelerator, "save_state", fail_one_writer):
+                    try:
+                        visit.save_state(accelerator, failed)
+                    except ValueError as exc:
+                        if "synthetic rank-local disk error" not in str(exc):
+                            raise
+                    else:
+                        raise AssertionError("rank-local save failure was ignored")
+                if failed.exists():
+                    raise AssertionError("a partial snapshot was published")
+                # Accelerate 1.6 writes the same scaler.pt from every rank.
+                # Only one process may write this shared file, even with AMP.
+                scaler = torch.amp.GradScaler("cpu")
+                torch_save = torch.save
+
+                def check_scaler_writer(obj, filename, *args, **kwargs):
+                    if rank and isinstance(filename, (str, Path)) and Path(filename).name == "scaler.pt":
+                        raise AssertionError("duplicate scaler writer")
+                    return torch_save(obj, filename, *args, **kwargs)
+
+                with patch.object(accelerator, "scaler", scaler), patch.object(torch, "save", check_scaler_writer):
+                    visit.save_state(accelerator, root / "scaled")
+                    if accelerator.scaler is not scaler:
+                        raise AssertionError("active scaler changed after saving")
+                    saved_scaler = torch.load(root / "scaled/scaler.pt", weights_only=True)
+                    if saved_scaler != scaler.state_dict():
+                        raise AssertionError("scaler checkpoint changed")
             output = []
             seen = []
             for batch in visit.dataloader(accelerator):
@@ -102,6 +143,7 @@ def _rank(rank, folder, launch):
                     if accelerator.sync_gradients:
                         grad = next(model.parameters()).grad.item()
                     opt.step()
+                    scheduler.step()
                     opt.zero_grad()
                 if accelerator.sync_gradients:
                     step = visit.commit(batch,accelerator)
@@ -111,7 +153,10 @@ def _rank(rank, folder, launch):
                     target = sum(c*10+p for c,p in ids) / n
                     if abs(grad-target) > 1e-5:
                         raise AssertionError((rank,step,grad,target))
-                    output.append([step,grad,visit.next_batch,seen,next(model.parameters()).item()])
+                    if scheduler.state_dict()["last_epoch"] != step:
+                        raise AssertionError("scheduler diverged from optimizer progress")
+                    output.append([step, grad, visit.next_batch, seen, next(model.parameters()).item(),
+                                   scheduler.get_last_lr(), torch.rand(1).item()])
                     seen=[]
                     if launch == "continuous" and step == 1:
                         visit.save_state(accelerator,root/f"state-{accum}")
@@ -134,7 +179,7 @@ class GlooCoverage(unittest.TestCase):
             make_plan(root)
             for mode in ("continuous","restart"):
                 torch.multiprocessing.spawn(_rank, args=(tmp,mode), nprocs=2, join=True)
-            for accum in (1,2):
+            for accum in (1, 2, 3):
                 counts = Counter()
                 for rank in range(2):
                     full = json.loads((root/f"continuous-{rank}-{accum}.json").read_text())

@@ -5,6 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from mikazuki.visit_plan import fingerprint
 from mikazuki.visit_plan_runtime import VisitRuntime, STATE_FILE
 from tests.test_visit_plan import config, make_plan
 from tests.test_visit_plan_ddp import _Module
@@ -15,12 +16,18 @@ class AcceleratorStub:
     num_processes = 1
     sync_gradients = True
     optimizer_step_was_skipped = False
+    _models = [object(), object()]
+    _optimizers = [object()]
+    _schedulers = [object()]
+    scaler = object()
+    files = ("random_states_0.pkl", "model.safetensors", "model_1.safetensors",
+             "optimizer.bin", "scheduler.bin", "scaler.pt")
 
     def save_state(self, name):
         folder = Path(name)
         folder.mkdir()
-        (folder/"random_states_0.pkl").write_bytes(b"fake-random-state")
-        (folder/"optimizer.bin").write_bytes(b"demo")
+        for item in self.files:
+            (folder / item).write_bytes(b"demo")
 
     def wait_for_everyone(self):
         pass
@@ -114,3 +121,53 @@ class ProgressTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"RNG"):
             run.save_state(self.acc,path)
         self.assertFalse(path.exists())
+
+    def test_incomplete_accelerate_save_is_rejected_before_publication(self):
+        run = self.runtime()
+        self.advance(run)
+        save = self.acc.save_state
+        for omitted in self.acc.files:
+            with self.subTest(omitted=omitted):
+                def partial_save(name):
+                    save(name)
+                    (Path(name) / omitted).unlink()
+
+                self.acc.save_state = partial_save
+                checkpoint = self.root / ("incomplete-" + omitted)
+                with self.assertRaisesRegex(ValueError, omitted):
+                    run.save_state(self.acc, checkpoint)
+                self.assertFalse(checkpoint.exists())
+
+    def test_zero_length_state_is_not_published(self):
+        run = self.runtime()
+        save = self.acc.save_state
+
+        def truncated_save(name):
+            save(name)
+            (Path(name) / "scheduler.bin").write_bytes(b"")
+
+        self.acc.save_state = truncated_save
+        checkpoint = self.root / "truncated"
+        with self.assertRaisesRegex(ValueError, "scheduler.bin"):
+            run.save_state(self.acc, checkpoint)
+        self.assertFalse(checkpoint.exists())
+
+    def test_finished_resume_rejects_incomplete_legacy_inventory(self):
+        run = self.runtime()
+        while not run.finished:
+            self.advance(run)
+        for omitted in ("model.safetensors", "optimizer.bin"):
+            with self.subTest(omitted=omitted):
+                checkpoint = self.root / ("legacy-" + omitted)
+                run.save_state(self.acc, checkpoint)
+                # Older writers could sign an inventory that was missing a file
+                # from the outset. A finished resume never calls load_state.
+                (checkpoint / omitted).unlink()
+                path = checkpoint / STATE_FILE
+                state = json.loads(path.read_text(encoding="utf-8"))
+                state.pop("progress_sha256")
+                state["state_files"].pop(omitted)
+                state["progress_sha256"] = fingerprint(state)
+                path.write_text(json.dumps(state), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, omitted):
+                    self.runtime(resume=checkpoint)
