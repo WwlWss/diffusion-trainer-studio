@@ -14,9 +14,7 @@ _LAYOUT_ASSET = "layout.96d49288.js"
 # Schemastery keeps previously edited fields from hidden union branches.
 # Prepare a separate request copy so switching back restores the original
 # settings. Imported TOML and custom parameters go through host validation.
-_VISIT_PLAN_UI = r"""
-const __visitPending=ref(false), __visitPreview=ref(null);
-const __visitForm=(raw)=>{
+_VISIT_PLAN_FORM = r"""__visitForm=(raw)=>{
     if(!raw || (t!=="anima-finetune" && t!=="sdxl-full")) return raw;
     const config={...raw};
     if(config.dataset_source==="visit_plan"){
@@ -34,7 +32,10 @@ const __visitForm=(raw)=>{
         delete config.visit_plan_config;
     }
     return config;
-};
+}"""
+
+_VISIT_PLAN_UI = r"""
+const __visitPending=ref(false), __visitPreview=ref(null);
 const __checkVisitPlan=async()=>{
     if(__visitPending.value) return;
     const generation=__previewGeneration.value;
@@ -284,13 +285,26 @@ def patch_training_layout_js(content: str) -> str:
         '["Component runtime is not ready."]);if(__admission.value)d.value=[]}else',
         "show pending consent separately from config errors",
     )
+    # Keep Vue state separate from the pure consent check and make the
+    # request helper self-contained for callers outside the training page.
+    content = _replace_once(
+        content,
+        'const __ackForPreview=',
+        _VISIT_PLAN_UI + 'const __ackForPreview=',
+        "initialize visit preflight state",
+    )
     content = _replace_once(
         content,
         'const __trainingRequest=async(endpoint,raw,experimentalAck)=>{let body={train_type:t,config:raw};',
-        _VISIT_PLAN_UI +
         'const __trainingRequest=async(endpoint,raw,experimentalAck)=>{'
         'let body={train_type:t,config:endpoint==="/api/training/rehydrate"?raw:__visitForm(raw)};',
         "send only the active dataset branch",
+    )
+    content = _replace_once(
+        content,
+        ',__requestEffective=',
+        ',' + _VISIT_PLAN_FORM + ',__requestEffective=',
+        "declare dataset filtering with the request helper",
     )
     content = _replace_once(
         content,
@@ -303,8 +317,9 @@ def patch_training_layout_js(content: str) -> str:
     )
     content = _replace_once(
         content,
-        '__refreshPreview=()=>{clearTimeout(__previewTimer.value);',
-        '__refreshPreview=()=>{__visitPreview.value=null;clearTimeout(__previewTimer.value);',
+        'watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);',
+        'watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);'
+        'watch(__previewGeneration,()=>{__visitPreview.value=null},{flush:"sync"});',
         "discard stale visit preflight on edit",
     )
     content = _replace_once(
