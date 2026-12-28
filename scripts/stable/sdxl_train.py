@@ -1194,6 +1194,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
     if args.output_config and args.visit_plan_config is not None:
+        if not args.config_file:
+            parser.error("--output_config requires --config_file")
         _validate_visit_plan(args, require_file=False)
     args = train_util.read_config_from_file(args, parser)
 

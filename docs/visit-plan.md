@@ -12,7 +12,7 @@ python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-p
 python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-plan.toml --backend sdxl-finetune --world-size 2
 ```
 
-`check` 默认检查计划内图像和分桶预算。`--metadata-only` 仅检查清单、记录、ID 和摘要，不检查图片内容、软链接或步数。`--out 新文件.json` 可保存报告。`--config` 接收生效的训练器 TOML，工作目录要与启动时一致。
+`check` 默认对每个不同的图片资产解码一次，检查截断文件并计算分桶预算。数据量大时，可先用 `--metadata-only` 检查清单、记录、ID 和摘要。该选项不检查图片内容、图片软链接或步数。`--out 新文件.json` 可保存报告。`--config` 接收生效的训练器 TOML，工作目录要与启动时一致。
 
 ## 清单格式
 
@@ -41,7 +41,7 @@ python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-p
 
 - 每轮数量与 `cycle_counts` 一致。caption 不能为空，保留 Unicode、原顺序、大小写、空格及重复标签。训练器不会从图片旁的 TXT 或缓存重建文本。
 - 根目录可用绝对路径或相对清单目录的路径，支持多个根。`visits` 位于清单目录内，`image` 相对指定根，拒绝绝对图片路径、盘符、路径穿越与逃出根目录的链接。只使用可信本地文件。
-- `source_variant` 表示输入图片版本，可为 `"1024"` 或 `"1536"`。实际训练面积由 `resolution` 指定。切换版本时另建计划，避免给同一 ID 加倍。
+- `source_variant` 表示输入图片版本，可为 `"1024"` 或 `"1536"`。实际训练面积由 `resolution` 指定。训练器 TOML 使用字符串格式，例如 `resolution = "1024"` 或 `resolution = "1024,1024"`。切换版本时另建计划，避免给同一 ID 加倍。
 - JSONL 推荐 UTF-8 无 BOM、LF 换行。对文件的实际字节计算摘要，含末行换行。可执行 `python -c "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('demo-visits/visits.jsonl').read_bytes()).hexdigest())"`。大文件建议分块计算。
 
 ## WebUI
@@ -50,6 +50,8 @@ python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-p
 2. 关闭两种文本编码输出缓存。Anima 预设如为 Disk，手动改成 Off。关闭其他数据源、重复、Multi、通配符、前后缀、打乱、dropout 和 token warmup。冻结文本编码器也必须关闭文本缓存。
 3. 设置实际分辨率和桶范围。普通预览允许尚未挂载的路径，未读取的项目会显示未检查。点击 **预检 Visit Plan（不启动训练）** 读取图片、核对计划指纹、每轮数量和预算。百万图在共享存储上可能需要较长时间。
 4. 下载配置并在同页重新载入，核实路径、分词长度、缓存和优化器后再启动。导出只引用清单，不包含图文或外部适配器。分享配置前检查个人目录。切回常规数据源可以恢复原配置。
+
+训练器 TOML 不保存本机显卡选择。重新载入后请在显卡设置中确认卡数并重新预检。不要在自定义参数中填写 `gpu_ids`。续训须保持原来的进程数、每卡批量和梯度累积步数。
 
 ## 命令行
 
@@ -93,4 +95,4 @@ Anima 核对 Qwen3 与 T5 的有效 ID 和掩码，默认各 512。SDXL 核对 C
 
 - `text_mismatches`、`token_mismatches`、`repeat_drift` 分别表示原文错配、分词输入不符和逆序重读漂移。三者应为零。
 - `distinct_text_pages` 是至少有两种原文的图片数。`collapsed_pages` 表示该分支有不同原文产生相同有效输入的图片数。`collapsed_pages_all_branches` 要求同一对原文在所有分支同时折叠。原因可能是标准化、大小写或长度限制。
-- `artist_visits` 仅计带明确 `@name` 的展示，忽略 `@_@`。对照原文、未截断结果和移除该标记后的分词结果，分别报告可见、截断和无法单独归因的数量。诊断不改写训练文本或自动扩展长度。`trainer_input` 只表示实际 token 输入，不能证明编码向量或训练效果。
+- `artist_visits` 仅计带明确 `@name` 的展示，忽略 `@_@`。诊断会保留逗号与空格，只在对照文本中移除标记，并比较原文与未截断结果。报告分别列出可见、截断和无法单独归因的数量。诊断不改写训练文本或自动扩展长度。`trainer_input` 只表示实际 token 输入，不能证明编码向量或训练效果。

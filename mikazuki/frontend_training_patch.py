@@ -36,6 +36,21 @@ _VISIT_PLAN_FORM = r"""__visitForm=(raw)=>{
 
 _VISIT_PLAN_UI = r"""
 const __visitPending=ref(false), __visitPreview=ref(null);
+// Older imported trainer configs kept folder/config in browser storage.
+// Upgrade those snapshots before Schemastery evaluates the new union.
+const __restoreDatasetSource=raw=>{
+    if(!raw || (t!=="anima-finetune" && t!=="sdxl-full")) return raw;
+    if(raw.dataset_source==="folder" || (raw.dataset_source==="config" && raw.dataset_config)){
+        if(raw.dataset_source==="folder") delete raw.dataset_config;
+        raw.dataset_source="standard";
+        if(t==="sdxl-full"){
+            for(const key of ["learning_rate","learning_rate_te1","learning_rate_te2"]){
+                if(typeof raw[key]==="number") raw[key]=String(raw[key]);
+            }
+        }
+    }
+    return raw;
+};
 const __checkVisitPlan=async()=>{
     if(__visitPending.value) return;
     const generation=__previewGeneration.value;
@@ -292,6 +307,18 @@ def patch_training_layout_js(content: str) -> str:
         'const __ackForPreview=',
         _VISIT_PLAN_UI + 'const __ackForPreview=',
         "initialize visit preflight state",
+    )
+    content = _replace_once(
+        content,
+        'let m=JSON.parse(_);m!=null&&m!=null&&Object.keys(m).length>0',
+        'let m=__restoreDatasetSource(JSON.parse(_));m!=null&&m!=null&&Object.keys(m).length>0',
+        "restore pre-Visit Plan autosaves",
+    )
+    content = _replace_once(
+        content,
+        'l.value=JSON.parse(_).map(m=>(!m.name&&m.value&&m.value.output_name',
+        'l.value=JSON.parse(_).map(m=>(__restoreDatasetSource(m.value),!m.name&&m.value&&m.value.output_name',
+        "restore pre-Visit Plan history",
     )
     content = _replace_once(
         content,

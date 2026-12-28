@@ -40,6 +40,12 @@ def validate_config(config: dict, train_type: str) -> None:
     if path is None and config.get("dataset_source") != "visit_plan":
         return
     _require(train_type in BACKENDS, f"{train_type} 暂不支持，需使用 Anima 或 SDXL 全参微调")
+    names = ("sdxl-full", "sdxl-finetune") if train_type == "sdxl-finetune" else ("anima-finetune",)
+    for field in ("train_type", "page_train_type", "model_train_type"):
+        _require(config.get(field) in (None, "", *names), f"this backend requires {field}={train_type}")
+    if train_type == "anima-finetune":
+        _require(config.get("anima_training_mode") in (None, "", "finetune"),
+                 "anima_training_mode must be finetune")
     _require(config.get("dataset_source") in (None, "", "visit_plan"),
              "dataset_source conflicts with visit_plan_config")
     _require(isinstance(path, (str, os.PathLike)) and str(path).strip(), "请指定 visit_plan_config 清单")
@@ -71,14 +77,27 @@ def validate_config(config: dict, train_type: str) -> None:
         for key in ("qwen3_max_token_length", "t5_max_token_length"):
             if config.get(key) is not None and (type(config[key]) is not int or config[key] < 1):
                 errors.append(f"{key} 需要正整数")
+    # TOML values supplied via an argparse namespace bypass the parser's
+    # numeric type conversion. Validate them before preview/export as well.
+    for key in ("train_batch_size", "gradient_accumulation_steps", "max_train_steps",
+                "bucket_reso_steps", "min_bucket_reso", "max_bucket_reso",
+                "save_every_n_steps", "save_every_n_epochs"):
+        value = config.get(key)
+        if value is not None and (type(value) is not int or value <= 0):
+            errors.append(f"{key} 需要正整数")
     for key in ("dataset_repeats", "num_repeats", "subset_repeats", "max_train_epochs"):
-        if config.get(key) not in (None, "", 1, "1"):
+        value = config.get(key)
+        if value is not None and (type(value) is not int or value != 1):
             errors.append(f"{key} 只能为 1，一次遍历包含全部 cycle")
     if any(config.get(k) for k in ("cache_latents", "cache_latents_to_disk")):
         for key in ("color_aug", "random_crop"):
             if config.get(key):
                 errors.append(f"cache_latents 不能和 {key} 同时使用")
     _require(not errors, "；".join(errors))
+    if config.get("resolution") is not None:
+        # The native parsers accept "size" or "width,height" and replace
+        # them with an integer pair before building the actual dataset.
+        BucketSettings.create(config, None, train_type)
 
 
 def _object(pairs):
@@ -252,12 +271,16 @@ class BucketSettings:
 
     @classmethod
     def create(cls, config, variant, backend):
-        raw = config.get("resolution") or variant
+        raw = config.get("resolution")
+        if raw is None:
+            raw = variant
         if isinstance(raw, str):
-            raw = raw.lower().replace("x", ",").split(",")
-        if isinstance(raw, int):
-            raw = (raw, raw)
-        res = tuple(map(int, raw))
+            _require(re.fullmatch(r"\s*\d+\s*(,\s*\d+\s*)?", raw),
+                     'resolution must be "size" or "width,height"')
+            raw = tuple(map(int, raw.split(",")))
+        _require(isinstance(raw, tuple) and all(type(n) is int for n in raw),
+                 'resolution must be "size" or "width,height"')
+        res = raw
         if len(res) == 1:
             res = res * 2
         align = 16 if backend == "anima-finetune" else 32
@@ -320,7 +343,7 @@ def _positive(config, key, default=1):
 
 class VisitSchedule:
     """One deterministic global list of same-shape batches. No distributed resampling."""
-    def __init__(self, plan, config, backend, *, world_size=1):
+    def __init__(self, plan, config, backend, *, world_size=1, verify_pixels=False):
         from PIL import Image
 
         self.plan = plan
@@ -351,6 +374,13 @@ class VisitSchedule:
                             with Image.open(f) as img:
                                 size = img.size
                                 img.verify()
+                            if verify_pixels:
+                                # JPEG verify() is a no-op for truncated pixel data.
+                                # Decode once per distinct asset in explicit preflight.
+                                # Training already decodes via the native cache/loader.
+                                f.seek(0)
+                                with Image.open(f) as img:
+                                    img.load()
                             f.seek(0)
                             for block in iter(lambda: f.read(1 << 20), b""):
                                 sources.update(block)
@@ -423,6 +453,7 @@ def preflight(config: dict, train_type: str, *, inspect_images: bool = True) -> 
                       source_variant=plan.source_variant, backend=train_type, budget=None,
                       images_checked=inspect_images, text_cache="off")
         if inspect_images:
-            schedule = VisitSchedule(plan, config, train_type, world_size=_positive(config, "world_size"))
+            schedule = VisitSchedule(plan, config, train_type, world_size=_positive(config, "world_size"),
+                                     verify_pixels=True)
             result.update(budget=schedule.budget(), schedule_fingerprint=schedule.fingerprint)
         return result

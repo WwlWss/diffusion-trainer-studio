@@ -307,6 +307,9 @@ def _check_loop(root, joint):
     run(["--resume", str(first), "--output_dir", str(root / "resumed")])
     assert batches[3:] == batches[2:3]
     assert (root / "resumed/tiny-step00000002-state").is_dir()
+    for state, expected in ((first, 1), (root / "out/tiny-state", 2), (root / "resumed/tiny-state", 2)):
+        scheduler = torch.load(state / "scheduler.bin", map_location="cpu", weights_only=True)
+        assert scheduler["last_epoch"] == expected
     run(["--resume", str(root / "resumed/tiny-state")])
     assert len(batches) == 4
 

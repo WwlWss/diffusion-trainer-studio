@@ -12,7 +12,7 @@ import unittest
 from PIL import Image
 
 from mikazuki.visit_plan import VisitPlan, VisitSchedule, preflight, validate_config
-from tools.visit_plan import example
+from tools.visit_plan import Statistics, artist_edits, example
 
 
 def make_plan(path, counts=(13, 9)):
@@ -116,7 +116,65 @@ class Contract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"\(1, 0\)"):
                 preflight(self.cfg,"anima-finetune")
 
+    def test_complete_preflight_rejects_truncated_jpeg_with_valid_header(self):
+        # Pillow's JPEG verify() accepts an intact header with missing pixel data.
+        image = self.root / "other/a.png"
+        Image.new("RGB", (128, 128), (100, 150, 200)).save(image, format="JPEG")
+        image.write_bytes(image.read_bytes()[:-40])
+        for backend in ("sdxl-finetune", "anima-finetune"):
+            with self.subTest(backend=backend), self.assertRaisesRegex(ValueError, r"\(1, 0\)"):
+                preflight(self.cfg, backend)
+        self.assertFalse(preflight(self.cfg, "sdxl-finetune", inspect_images=False)["images_checked"])
+
+    def test_reject_invalid_budget_before_accessing_files(self):
+        for key in ("train_batch_size", "gradient_accumulation_steps", "max_train_steps",
+                    "min_bucket_reso", "max_bucket_reso", "bucket_reso_steps", "max_train_epochs",
+                    "save_every_n_steps", "save_every_n_epochs"):
+            for value in (0, -1, 1.5, True, "1"):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    validate_config({"visit_plan_config": "offline.json", key: value}, "sdxl-finetune")
+        for bad in ("64x64", "64,64,64", "0", 64):
+            with self.subTest(resolution=bad), self.assertRaisesRegex(ValueError, "resolution"):
+                validate_config(self.cfg | {"resolution": bad}, "anima-finetune")
+
+    def test_artist_counterfactual_keeps_delimiters_out_of_visibility_count(self):
+        self.assertEqual(list(artist_edits("sky,@demo")), ["sky,"])
+        self.assertEqual(list(artist_edits("sky, @_@")), [])
+        self.assertEqual(list(artist_edits("sky, @demo,  blue")), ["sky, ,  blue"])
+        self.assertEqual(list(artist_edits("name@example.org, sky")), [])
+
+        class Boundary:
+            anima = True
+            tokenizers = {"test": object()}
+            limits = {"test": 4}
+
+            @staticmethod
+            def encode(text):
+                return {"test": list(text[:4])}
+
+            @staticmethod
+            def unbounded(name, text):
+                return list(text)
+
+        # The comma is visible, but the entire artist tag is past the limit.
+        with VisitPlan(self.path) as plan:
+            from dataclasses import replace
+            boundary = Boundary()
+            boundary.plan = [replace(plan[0], caption="sky, @demo")]
+            stats = Statistics(boundary)
+            text = boundary.plan[0].caption
+            stats.observe(0, {"caption": text, "tokens": boundary.encode(text)})
+            branch = stats.report()["branches"]["test"]
+            self.assertEqual((branch["artist_visible"], branch["artist_truncated"]), (0, 1))
+
     def test_config_conflicts(self):
+        for key in ("model_train_type", "page_train_type", "train_type"):
+            for backend, mismatch in (("sdxl-finetune", "anima-finetune"), ("anima-finetune", "sdxl-full")):
+                with self.subTest(backend=backend, field=key), self.assertRaisesRegex(ValueError, key):
+                    preflight(self.cfg | {key: mismatch}, backend, inspect_images=False)
+        validate_config(self.cfg | {"page_train_type": "sdxl-full"}, "sdxl-finetune")
+        with self.assertRaisesRegex(ValueError, "anima_training_mode"):
+            validate_config(self.cfg | {"anima_training_mode": "lora"}, "anima-finetune")
         for key, value in (("in_json","0"),("dataset_config","other.toml"),("train_data_dir","x"),
                            ("caption_prefix","off"),("anima_text_encoder_cache_mode","disk"),
                            ("cache_text_encoder_outputs","false"),("cache_text_encoder_outputs_to_disk",True),

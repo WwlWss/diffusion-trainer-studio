@@ -35,11 +35,6 @@ def validate_visit_args(args):
     from mikazuki.visit_plan import validate_config
     if not args.visit_plan_config:
         raise ValueError("This Anima trainer requires --visit_plan_config. Use the regular trainer for directory data.")
-    for field in ("train_type", "page_train_type", "model_train_type"):
-        if getattr(args, field, None) not in (None, "", "anima-finetune"):
-            raise ValueError(f"Visit Plan in this trainer requires {field}=anima-finetune.")
-    if getattr(args, "anima_training_mode", None) not in (None, "", "finetune"):
-        raise ValueError("Visit Plan requires anima_training_mode=finetune.")
     validate_config(vars(args), "anima-finetune")
 
 
@@ -312,6 +307,10 @@ def patch_checkpoint_io(text: str) -> str:
 
 
 def patch_args(text: str) -> str:
+    text = replace_once(
+        text, 'with open(config_path, "w") as f:', 'with open(config_path, "w", encoding="utf-8") as f:',
+        "Anima Visit Plan UTF-8 TOML export",
+    )
     anchor = "    config_args = argparse.Namespace(**ignore_nesting_dict)\n"
     text = replace_once(text, anchor, '''    if not hasattr(args, "visit_plan_config") and (
         "visit_plan_config" in ignore_nesting_dict or ignore_nesting_dict.get("dataset_source") == "visit_plan"

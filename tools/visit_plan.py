@@ -97,16 +97,13 @@ class Boundary:
 
 def artist_edits(text):
     """Produce counterfactual probes only. Never pass edits into a training batch."""
-    for token in re.finditer(r"(?<!\S)@[^,\r\n]+", text):
+    for token in re.finditer(r"(?<![^\s,])@[^,\r\n]+", text):
         tag = token.group().strip()
         if tag == "@_@" or not any(ch.isalnum() for ch in tag[1:]):
             continue
-        left, right = text[:token.start()], text[token.start() + len(tag):]
-        if right.startswith(","):
-            right = right[1:].lstrip()
-        else:
-            left = left.rstrip().removesuffix(",")
-        yield left + right
+        # Keep punctuation and whitespace byte-for-byte. A visible comma
+        # before a fully truncated tag must not count as artist evidence.
+        yield text[:token.start()] + text[token.start() + len(tag):]
 
 
 class Statistics:

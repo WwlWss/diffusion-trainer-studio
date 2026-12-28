@@ -10,7 +10,9 @@ import importlib.util
 import json
 import logging
 import os
+import pathlib
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -22,27 +24,66 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def native_config_reader(path, *, stage_anima=False):
+    """Exercise native TOML readers without importing the competing library packages."""
+    import toml
+
+    text = path.read_text(encoding="utf-8")
+    if stage_anima:
+        from tools.apply_anima_visit_plan_patch import patch_args
+
+        text = patch_args(text)
+    fn = next(n for n in ast.parse(text).body if getattr(n, "name", None) == "read_config_from_file")
+
+    # Simulate a Windows process whose locale is not UTF-8.
+    def native_open(*args, **kwargs):
+        kwargs.setdefault("encoding", "cp1252")
+        return open(*args, **kwargs)
+
+    scope = dict(argparse=argparse, os=os, toml=toml, logger=logging.getLogger(__name__),
+                 pathlib=pathlib, open=native_open)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope)
+    return scope["read_config_from_file"]
+
+
 class StableVisitPlanTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("toml"), "TOML is not installed.")
-    def test_unsupported_toml_cannot_silently_switch_to_directory_training(self):
-        import toml
+    def test_native_config_export_uses_utf8_for_both_trainers(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--config_file")
+        parser.add_argument("--output_config", action="store_true")
+        parser.add_argument("--visit_plan_config")
+        parser.add_argument("--max_train_steps", type=int)
+        with tempfile.TemporaryDirectory() as temp:
+            for backend, path in (
+                ("sdxl", ROOT / "scripts/stable/library/train_util.py"),
+                ("anima", ROOT / "sd-scripts/library/args.py"),
+            ):
+                with self.subTest(backend=backend):
+                    read = native_config_reader(path, stage_anima=backend == "anima")
+                    config = str(Path(temp) / (backend + ".toml"))
+                    manifest = "数据 目录/plan.json"
+                    args = parser.parse_args(["--output_config", "--config_file", config,
+                                              "--visit_plan_config", manifest, "--max_train_steps", "1600"])
+                    with self.assertRaises(SystemExit) as exported:
+                        read(args, parser)
+                    self.assertEqual(exported.exception.code, 0)
+                    with patch.object(sys, "argv", ["train", "--config_file", config]):
+                        loaded = read(parser.parse_args(), parser)
+                    self.assertEqual(loaded.visit_plan_config, manifest)
+                    self.assertEqual(loaded.max_train_steps, 1600)
 
-        # Execute both real readers without importing Torch or competing
-        # 'library' packages. The CPU test below also uses stable's full parser.
+    @unittest.skipUnless(importlib.util.find_spec("toml"), "TOML is not installed.")
+    def test_unsupported_toml_cannot_silently_switch_to_directory_training(self):
         parser = argparse.ArgumentParser()
         parser.add_argument("--config_file")
         parser.add_argument("--output_config", action="store_true")
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "train.toml"
             for backend in ("dev", "stable"):
-                source = ROOT / "scripts" / backend / "library" / "train_util.py"
-                tree = ast.parse(source.read_text(encoding="utf-8"))
-                fn = next(n for n in tree.body if getattr(n, "name", None) == "read_config_from_file")
-                scope = dict(argparse=argparse, os=os, toml=toml, logger=logging.getLogger(__name__))
-                exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), scope)
+                read = native_config_reader(ROOT / "scripts" / backend / "library" / "train_util.py")
                 with self.subTest(backend=backend), patch.object(sys, "argv", ["train", "--config_file", str(path)]):
                     path.write_text('[dataset]\ntrain_data_dir = "images"\n', encoding="utf-8")
-                    read = scope["read_config_from_file"]
                     self.assertEqual(read(parser.parse_args(), parser).train_data_dir, "images")
                     for field in ('visit_plan_config = "plan.json"', 'dataset_source = "visit_plan"'):
                         path.write_text("[dataset]\n" + field + "\n", encoding="utf-8")
@@ -195,11 +236,20 @@ def check_stable():
             "--gradient_accumulation_steps", "2", "--pretrained_model_name_or_path", "synthetic",
         ]
         with patch.object(sdxl, "load_tokenizers", side_effect=AssertionError("late validation")):
+            with patch.object(sys, "argv", [trainer.__file__, *common, "--output_config"]):
+                with case.assertRaises(SystemExit) as missing_output:
+                    runpy.run_path(trainer.__file__, run_name="__main__")
+                assert missing_output.exception.code == 2
             for flag in ("cache_text_encoder_outputs", "cache_text_encoder_outputs_to_disk",
                          "shuffle_caption", "enable_wildcard", "deepspeed", "fused_backward_pass"):
                 with case.assertRaisesRegex(ValueError, flag):
                     trainer.train(parser.parse_args(common + ["--" + flag]))
             toml = root / "invalid.toml"
+            for field in ("train_type", "model_train_type", "page_train_type"):
+                toml.write_text(f'[training]\n{field} = "sdxl-lora"\n', encoding="utf-8")
+                with patch.object(sys, "argv", ["sdxl_train.py", *common, "--config_file", str(toml)]):
+                    with case.assertRaisesRegex(ValueError, field):
+                        trainer.train(util.read_config_from_file(parser.parse_args(), parser))
             for value in ("true", '"false"'):
                 toml.write_text(f"[training]\nskip_cache_check = true\ncache_text_encoder_outputs = {value}\n", encoding="utf-8")
                 with patch.object(sys, "argv", ["sdxl_train.py", *common, "--config_file", str(toml)]):
@@ -317,6 +367,9 @@ def check_stable():
                                                 "--max_data_loader_n_workers", "2", "--persistent_data_loader_workers"])
                 assert resumed == complete[2:] and total == steps
                 end = root / "225" / "last-state"
+                for state, expected in ((step_one, 1), (end, steps), (root / "restart/last-state", steps)):
+                    scheduler = torch.load(state / "scheduler.bin", map_location="cpu", weights_only=True)
+                    assert scheduler["last_epoch"] == expected
                 assert run(options + ["--resume", str(end)])[0] == []
         gc.collect()
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from mikazuki.multi_caption_config import rehydrate_multi_caption_policy
 from mikazuki.parameter_policy import validate_parameter_policy
 from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
-from mikazuki.training_data_contract import validate_visit_plan_config
+from mikazuki.training_data_contract import normalize_visit_plan_budget, validate_visit_plan_config
 from mikazuki.training_gui_args import (
     PRODIGY_TYPES,
     _arg_key,
@@ -159,6 +159,7 @@ def rehydrate_trainer_config(
     if "sd3_reproducible" in overrides:
         raise ValueError("Imported Trainer TOML must specify sd3_reproducible at the top level.")
     backend = "sdxl-finetune" if page_train_type == "sdxl-full" else page_train_type
+    normalize_visit_plan_budget(config, overrides)
     validate_visit_plan_config(config, backend, overrides)
     parameter_policy_path = config.pop("parameter_policy_config", None)
     blockers = sd3_reproducible_blockers(
@@ -440,6 +441,11 @@ def rehydrate_trainer_config(
     if opt_args:
         config["optimizer_args_custom"] = opt_args
 
+    if backend == "sdxl-finetune":
+        # Both dataset branches share string inputs for scientific notation.
+        for key in ("learning_rate", "learning_rate_te1", "learning_rate_te2"):
+            if type(config.get(key)) in (int, float):
+                config[key] = str(config[key])
     if "visit_plan_config" in config:
         config["dataset_source"] = "visit_plan"
         if page_train_type == "anima-finetune":
@@ -448,11 +454,6 @@ def rehydrate_trainer_config(
             # The page defaults to 225, whereas a CLI config without this
             # option uses a single 75-token content block.
             config.setdefault("max_token_length", 75)
-            # The real SDXL page uses string inputs to accept scientific
-            # notation, while trainer TOML always contains numbers.
-            for key in ("learning_rate", "learning_rate_te1", "learning_rate_te2"):
-                if type(config.get(key)) in (int, float):
-                    config[key] = str(config[key])
     elif page_train_type in {"anima-finetune", "sdxl-full"}:
         config["dataset_source"] = "standard"
     else:

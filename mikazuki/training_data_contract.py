@@ -39,10 +39,23 @@ def validate_visit_plan_path(config: dict) -> None:
         raise ValueError("Visit Plan 需要填写 visit_plan_config 本地清单文件路径。")
 
 
+def normalize_visit_plan_budget(config: dict, overrides: dict | None) -> None:
+    """Compile quoted GUI integers before validating or reloading the numeric controls."""
+    if "visit_plan_config" not in config:
+        return
+    for source in (config, overrides or {}):
+        for key in ("train_batch_size", "gradient_accumulation_steps", "max_train_steps", "max_train_epochs"):
+            value = source.get(key)
+            if isinstance(value, str) and value.isdecimal():
+                source[key] = int(value)
+
+
 def validate_visit_plan_config(config: dict, train_type: str, overrides: dict | None = None) -> None:
     """Check routing before any backend can discard conflicting fields."""
     active = "visit_plan_config" in config or config.get("dataset_source") == "visit_plan"
     overrides = overrides or {}
+    if active and "gpu_ids" in overrides:
+        raise ValueError("Visit Plan 请通过显卡设置选择 gpu_ids，不能在自定义参数中覆盖启动卡数。")
     if (
         "visit_plan_config" in overrides
         or (active and "dataset_source" in overrides)

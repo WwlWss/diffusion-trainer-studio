@@ -4077,7 +4077,7 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
                 args_dict[key] = str(value)
 
         # convert to toml and output to file
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8") as f:
             toml.dump(args_dict, f)
 
         logger.info(f"Saved config file / 設定ファイルを保存しました: {config_path}")

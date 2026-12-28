@@ -67,6 +67,29 @@ class VisitPlanConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "max_token_length"):
                 prepare("sdxl-full", max_token_length=rejected)
 
+    def test_plan_budget_is_numeric_before_preview_and_after_import(self):
+        for page in PAGES:
+            for field in ("max_train_steps", "max_train_epochs", "train_batch_size", "gradient_accumulation_steps"):
+                with self.subTest(page=page, field=field):
+                    value = 1 if field == "max_train_epochs" else 2
+                    prepared = prepare(page, ui_custom_params=f'{field}="{value}"')
+                    self.assertEqual(prepared.config[field], value)
+                    gui = rehydrate_trainer_config({"visit_plan_config": MANIFEST, field: str(value)}, page)
+                    self.assertEqual(gui[field], value)
+                    for invalid in (0, -1, 1.5, True):
+                        with self.assertRaisesRegex(ValueError, field):
+                            prepare(page, ui_custom_params=toml.dumps({field: invalid}))
+
+    def test_custom_toml_cannot_change_gpu_topology_on_reload(self):
+        for page in PAGES:
+            with self.subTest(page=page):
+                overlay = 'gpu_ids=["0","1"]'
+                with self.assertRaisesRegex(ValueError, "gpu_ids"):
+                    prepare(page, ui_custom_params=overlay)
+                with self.assertRaisesRegex(ValueError, "gpu_ids"):
+                    rehydrate_trainer_config({"visit_plan_config": MANIFEST, "ui_custom_params": overlay}, page)
+                self.assertEqual(prepare(page, gpu_ids=["0", "1"]).gpu_ids, ["0", "1"])
+
     def test_explicit_conflicts_in_all_input_paths(self):
         for page in PAGES:
             for key, value in (

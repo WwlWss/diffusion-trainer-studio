@@ -194,6 +194,10 @@ class VisitPlanForms(unittest.TestCase):
     def setUpClass(cls):
         app = (ASSETS / "app.547295de.js").read_text(encoding="utf-8")
         layout = patch_training_layout_js(LAYOUT.read_text(encoding="utf-8"))
+        autosave = layout.index("const y=()=>{try{let _=localStorage.getItem(`configs-")
+        history = layout.index("const I=()=>{const _=localStorage.getItem(`configs-")
+        cls.storage = (layout[autosave:layout.index(",__resolveGuiState=", autosave)] + ";\n"
+                       + layout[history:layout.index(",A=()=>{localStorage.setItem(`configs-", history)])
         # The shipped VuePress app embeds a standalone Schemastery instance.
         core = app[app.index("y4=Object.defineProperty,pt="):app.index(",B4=Object.defineProperty,Et=")]
         update = layout[layout.index("function UpdateSchema("):layout.index("class SchemaManager")]
@@ -239,6 +243,33 @@ class VisitPlanForms(unittest.TestCase):
                 again = request(api.preview_training_config, page, reloaded)
                 self.assertEqual(again.status, "success", again.message)
                 self.assertEqual(again.data["effective_config"], effective)
+
+    def test_legacy_local_storage_uses_standard_branch_before_schema_resolution(self):
+        for page in PAGES:
+            with self.subTest(page=page):
+                folder, config = self.exercise(page, self.storage + """
+                    const a=ref(null),l=ref([]),ElMessage={success(){}};
+                    const localStorage={getItem:key=>JSON.stringify(key.endsWith("-autosave")
+                        ? {dataset_source:"folder",train_data_dir:"legacy",dataset_config:"stale.toml"}
+                        : [{value:{dataset_source:"config",dataset_config:"selected.toml"}}])};
+                    I();y();
+                    console.log(JSON.stringify([a.value,l.value[0].value].map(raw=>__visitForm(n.value(raw)))));
+                """)
+                for raw, field, value in ((folder, "train_data_dir", "legacy"), (config, "dataset_config", "selected.toml")):
+                    self.assertEqual(raw["dataset_source"], "standard")
+                    result = request(api.preview_training_config, page, raw)
+                    self.assertEqual(result.status, "success", result.message)
+                    self.assertEqual(result.data["effective_config"][field], value)
+                    self.assertNotIn("visit_plan_config", result.data["effective_config"])
+
+    def test_standard_sdxl_toml_reloads_into_the_same_page(self):
+        page = "sdxl-full"
+        raw = self.exercise(page, 'console.log(JSON.stringify(n.value({train_data_dir:"images"})));')
+        effective = request(api.preview_training_config, page, raw).data["effective_config"]
+        gui = request(api.rehydrate_training_config, page, effective).data["gui_state"]
+        restored = self.exercise(page, f"console.log(JSON.stringify(__visitForm(n.value({json.dumps(gui)}))));")
+        self.assertEqual(restored["dataset_source"], "standard")
+        self.assertEqual(request(api.preview_training_config, page, restored).data["effective_config"], effective)
 
     def test_explicit_preflight_button_only_posts_preview_and_discards_stale_results(self):
         result = self.exercise("sdxl-full", """
