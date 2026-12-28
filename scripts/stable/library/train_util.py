@@ -1262,7 +1262,10 @@ class BaseDataset(torch.utils.data.Dataset):
                 self.prior_loss_weight if image_info.is_reg else 1.0
             )  # in case of fine tuning, is_reg is always False
 
-            flipped = subset.flip_aug and random.random() < 0.5  # not flipped or flipped with 50% chance
+            # A cached SDXL Visit Plan binds the choice to the scheduled visit.
+            flipped = getattr(image_info, "visit_flip", None)
+            if flipped is None:
+                flipped = subset.flip_aug and random.random() < 0.5
 
             # image/latentsを処理する
             if image_info.latents is not None:  # cache_latents=Trueの場合
@@ -2599,10 +2602,11 @@ def cache_batch_latents(
     img_tensors = torch.stack(images, dim=0)
     img_tensors = img_tensors.to(device=vae.device, dtype=vae.dtype)
 
-    # Visit Plan disk misses use one posterior RNG stream per asset. Hits and
-    # changes to VAE batching must not advance the training RNG or other assets.
+    # Visit Plan uses one posterior RNG stream per asset in memory and on disk.
+    # Flip consumes the next draw of the same stream. Ordinary datasets keep
+    # the native sampler and training RNG.
     sample_kwargs = {}
-    if cache_to_disk and hasattr(image_infos[0], "visit_latent_seed"):
+    if hasattr(image_infos[0], "visit_latent_seed"):
         sample_kwargs["generator"] = [
             torch.Generator(device=vae.device).manual_seed(info.visit_latent_seed) for info in image_infos
         ]

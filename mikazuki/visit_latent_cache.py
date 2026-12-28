@@ -112,20 +112,24 @@ def _validate_npz(path, info, *, anima, flip, alpha):
                 raise ValueError(f"invalid {name} shape, dtype or non-finite values")
 
 
+def latent_key(identity, info, asset, image_digest):
+    """Stable v1 key for both posterior sampling and the native disk archive."""
+    return fingerprint([identity, asset, image_digest, info.image_size, info.bucket_reso, info.resized_size])
+
+
 @dataclass(frozen=True)
 class LatentStore:
     """A single sealed NPZ per asset, sharded by key. Picklable by spawn workers."""
     directory: Path
-    identity: str
     anima: bool
     flip: bool
     alpha: bool
 
-    def path_for(self, info, asset, image_digest):
-        key = fingerprint([self.identity, asset, image_digest, info.image_size, info.bucket_reso, info.resized_size])
+    def path_for(self, key):
         return self.directory / key[:2] / (key + ".npz")
 
-    def verified_image(self, info, image_digest):
+    @staticmethod
+    def verified_image(info, image_digest, alpha):
         # Native loaders accept an in-memory PIL image. Hash and decode the
         # very same bytes, even when a source is replaced during warm-up.
         from PIL import Image
@@ -134,7 +138,7 @@ class LatentStore:
         if sha256(raw).hexdigest() != image_digest:
             raise ValueError("source image changed after Visit Plan indexing")
         with Image.open(BytesIO(raw)) as image:
-            return image.convert("RGBA" if self.alpha else "RGB")
+            return image.convert("RGBA" if alpha else "RGB")
 
     @staticmethod
     def temporary(path):

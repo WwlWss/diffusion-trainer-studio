@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,9 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 
-from tests.test_visit_plan import config, make_plan
+from PIL import Image
+
+from tests.test_visit_plan import config, make_plan, write
 
 
 class _Base:
@@ -36,7 +39,85 @@ class _Module:
     BaseDataset = _Base
 
 
-def _rank(rank, folder, launch):
+def _sdxl_resume(root, rank, launch):
+    """The first resumed update includes a shared image and a rank with no local tail."""
+    import hashlib
+    import random
+    import sys
+    import torch
+    from accelerate import Accelerator
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+    from mikazuki.visit_plan_runtime import VisitRuntime
+
+    # These are isolated spawn workers. Use the actual stable cache and dataset.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/stable"))
+    from library import train_util
+    train_util.HIGH_VRAM = True
+
+    class Posterior(torch.nn.Module):
+        device, dtype = torch.device("cpu"), torch.float32
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.ones(1))
+
+        def encode(self, images):
+            pixels = images[:, :1, ::8, ::8].expand(-1, 4, -1, -1) * self.scale
+            params = torch.cat([pixels, torch.zeros_like(pixels)], dim=1)
+            return SimpleNamespace(latent_dist=DiagonalGaussianDistribution(params))
+
+    for disk in (False, True):
+        mode = "disk" if disk else "memory"
+        checkpoint = root / f"state-{mode}"
+        restart = launch == "restart"
+        args = SimpleNamespace(**config(root / "plan.json"), cache_latents=True, cache_latents_to_disk=disk,
+                               output_dir=str(root), flip_aug=True, resume=str(checkpoint) if restart else None)
+        visit = VisitRuntime(args, "sdxl-finetune", dataset_module=train_util,
+                             tokenizer=SimpleNamespace(model_max_length=77))
+        visit.dataset.base.get_input_ids = lambda *args: torch.zeros(1, 77, dtype=torch.long)
+        accelerator = Accelerator(cpu=True, gradient_accumulation_steps=2)
+        random.seed(24 + rank)
+        torch.manual_seed(110 + rank)
+        model = torch.nn.Linear(1, 1, bias=False)
+        model, opt = accelerator.prepare(model, torch.optim.SGD(model.parameters(), lr=0.01))
+        before, python_before = torch.get_rng_state(), random.getstate()
+        visit.dataset.cache_latents(Posterior(), 2, disk)
+        unchanged = torch.equal(before, torch.get_rng_state()) and python_before == random.getstate()
+        stats = visit.dataset.cache_stats
+        if restart:
+            # In the trainer the precomputed tensors already exist at load_state.
+            accelerator.load_state(str(checkpoint))
+        batches = []
+        for batch in visit.dataloader(accelerator):
+            with visit.accumulate(accelerator, batch, model):
+                latents = batch["latents"]
+                batches.append([batch["visit_ids"], batch["captions"], batch["flippeds"],
+                                [hashlib.sha256(row.numpy()).hexdigest() for row in latents]])
+                prediction = model(latents.flatten(1).mean(1, keepdim=True))
+                error = prediction - torch.randn_like(prediction)
+                accelerator.backward(visit.loss(error.square(), batch))
+                if accelerator.sync_gradients:
+                    grad = next(model.parameters()).grad.item()
+                opt.step()
+                opt.zero_grad()
+            if accelerator.sync_gradients:
+                step = visit.commit(batch, accelerator)
+                if step == 1:
+                    visit.save_state(accelerator, checkpoint)
+                    batches.clear()
+        if disk and not restart and rank == 0:
+            # Leave two hits and one miss for the other launch. Ownership of
+            # the first remaining image moves from rank 1 to rank 0 on resume.
+            idx = next(visit.schedule.warm_indices(1))
+            Path(visit.dataset._info(idx, visit.plan[idx]).latents_npz).unlink()
+        result = dict(batches=batches, grad=grad, weight=next(model.parameters()).item(),
+                      stats=stats, unchanged=unchanged)
+        (root / f"{launch}-{rank}-{mode}.json").write_text(json.dumps(result))
+        visit.plan.close()
+        accelerator.free_memory()
+
+
+def _rank(rank, folder, launch, sdxl=False):
     from datetime import timedelta
     import torch
     import torch.distributed as dist
@@ -51,6 +132,9 @@ def _rank(rank, folder, launch):
     dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=80),
                             init_method=(root/("rendezvous-"+launch)).as_uri())
     try:
+        if sdxl:
+            _sdxl_resume(root, rank, launch)
+            return
         for accum in (1, 2, 3):
             args = SimpleNamespace(**(config(root/"plan.json") | {"gradient_accumulation_steps":accum}))
             if launch == "restart":
@@ -202,10 +286,13 @@ def _rank(rank, folder, launch):
 
 
 class GlooCoverage(unittest.TestCase):
-    def test_uneven_batches_real_two_rank_gradient_and_restart(self):
+    def setUp(self):
         import torch
         if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
             self.skipTest("PyTorch build does not include Gloo")
+
+    def test_uneven_batches_real_two_rank_gradient_and_restart(self):
+        import torch
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             make_plan(root)
@@ -219,6 +306,45 @@ class GlooCoverage(unittest.TestCase):
                     self.assertEqual(full[1:],restart)
                     counts.update(tuple(key) for step in full for key in step[3])
                 self.assertEqual(counts,Counter((c,p) for c,n in enumerate((13,9),1) for p in range(n)))
+
+    @unittest.skipUnless(
+        all(importlib.util.find_spec(name) for name in ("transformers", "diffusers", "voluptuous", "toml")),
+        "Install the SDXL trainer dependencies for this CPU integration test.",
+    )
+    def test_sdxl_cached_resume_on_uneven_tail(self):
+        import torch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(4):
+                Image.new("RGB", (64, 64), (50 * i, 0, 0)).save(root / f"{i}.png")
+            rows = [dict(cycle=c, pos=p, root="a", image=f"{i}.png", caption=f"tag, {c}-{p}")
+                    for c, images in enumerate(((0, 1, 2, 0), (1, 1, 2, 3, 1)), 1)
+                    for p, i in enumerate(images)]
+            write(root, rows, dict(format="dts.visit_plan", version=1, roots={"a": "."},
+                                   source_variant="1024", cycle_counts=[4, 5], visits="visits.jsonl"))
+            for launch in ("continuous", "restart"):
+                torch.multiprocessing.spawn(_rank, args=(tmp, launch, True), nprocs=2, join=True)
+            gradients = set()
+            for rank in range(2):
+                reference = None
+                for mode in ("memory", "disk"):
+                    with self.subTest(rank=rank, cache=mode):
+                        full, restart = [json.loads((root / f"{run}-{rank}-{mode}.json").read_text())
+                                         for run in ("continuous", "restart")]
+                        self.assertEqual(full.pop("stats")["encoded"], 4)
+                        hits = 2 if mode == "disk" else 0
+                        self.assertEqual(restart.pop("stats"), dict(assets=3, hits=hits, encoded=3 - hits, invalid=0))
+                        self.assertEqual(len(full["batches"]), 2)
+                        self.assertEqual(any(None in b[0] for b in full["batches"]), bool(rank))
+                        self.assertEqual(full["grad"], restart["grad"])
+                        self.assertEqual(full, restart)
+                        self.assertTrue(restart["unchanged"])
+                        gradients.add(full["grad"])
+                        if reference is None:
+                            reference = full
+                        else:
+                            self.assertEqual(reference, full)
+            self.assertEqual(len(gradients), 1)
 
 
 if __name__=="__main__":

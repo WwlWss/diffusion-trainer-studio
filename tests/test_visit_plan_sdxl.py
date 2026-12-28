@@ -106,16 +106,147 @@ class StableVisitPlanTests(unittest.TestCase):
             ("torch", "accelerate", "transformers", "diffusers", "PIL", "voluptuous", "toml")),
         "Install the SDXL trainer dependencies for this CPU integration test.",
     )
-    def test_stable_training_input(self):
+    def run_isolated(self, mode):
         # Avoid importing the stable 'library' over another trainer in a discovery run.
         run = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--stable"],
+            [sys.executable, str(Path(__file__).resolve()), mode],
             cwd=ROOT, capture_output=True, text=True, timeout=240,
             env=dict(os.environ, CUDA_VISIBLE_DEVICES="-1", ACCELERATE_USE_CPU="true",
                      HF_HUB_OFFLINE="1", WANDB_MODE="disabled", PYTHONUTF8="1"),
             encoding="utf-8",
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_stable_training_input(self):
+        self.run_isolated("--stable")
+
+    def test_cached_posterior_per_image_across_resume(self):
+        self.run_isolated("--posteriors")
+
+
+def check_posteriors():
+    """Real CPU VAE. Check the random draws separately from batched convolution rounding."""
+    sys.path[:0] = [str(ROOT), str(ROOT / "scripts/stable")]
+    import random
+    import numpy as np
+    import torch
+    from diffusers import AutoencoderKL
+    from diffusers.models.autoencoders import vae as distributions
+    from library import train_util
+    from mikazuki.visit_plan import fingerprint
+    from mikazuki.visit_plan_runtime import VisitRuntime
+    from PIL import Image
+    from tests.test_visit_plan import config, write
+    from tests.test_visit_plan_progress import AcceleratorStub
+
+    torch.set_num_threads(1)
+    torch.manual_seed(111)
+    train_util.HIGH_VRAM = True
+    vae = AutoencoderKL(
+        down_block_types=("DownEncoderBlock2D",) * 4, up_block_types=("UpDecoderBlock2D",) * 4,
+        block_out_channels=(4,) * 4, layers_per_block=1, latent_channels=4, norm_num_groups=1, sample_size=64,
+    ).eval().requires_grad_(False)
+    randn = distributions.randn_tensor
+    acc = AcceleratorStub()
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        for i in range(12):
+            image = Image.new("RGB", (64, 64), (i * 13, 30, 11))
+            image.paste((0, 0, 0), (0, 0, 15, 64))
+            image.save(root / f"{i}.png")
+        # Asset 4 spans the checkpoint. Asset 7 appears twice with different captions.
+        cycles = [range(5), [4, 5, 6, 7, 8, 9, 10, 11, 7]]
+        rows = [dict(cycle=c, pos=p, root="a", image=f"{i}.png", caption=f"tag {c}-{p}")
+                for c, images in enumerate(cycles, 1) for p, i in enumerate(images)]
+        manifest = write(root, rows, dict(format="dts.visit_plan", version=1, source_variant="1024",
+                                          roots={"a": "."}, cycle_counts=[5, 9], visits="visits.jsonl"))
+
+        # A directory dataset uses the native sampler, with no Visit Plan seed.
+        for disk in (True, False):
+            info = train_util.ImageInfo("ordinary", 1, "tag", False, str(root / "0.png"))
+            info.bucket_reso = info.resized_size = (64, 64)
+            info.latents_npz = str(root / "ordinary.npz")
+            before = torch.get_rng_state()
+            train_util.cache_batch_latents(vae, disk, [info], True, False, False)
+            assert not torch.equal(before, torch.get_rng_state())
+
+        def warm(disk, directory, batch, misses, resume=None):
+            options = config(manifest) | dict(train_batch_size=1, gradient_accumulation_steps=1,
+                                               output_dir=str(root / directory), cache_latents=True,
+                                               cache_latents_to_disk=disk, flip_aug=flip, resume=resume)
+            run = VisitRuntime(SimpleNamespace(**options), "sdxl-finetune", dataset_module=train_util,
+                               tokenizer=SimpleNamespace(model_max_length=77))
+            stack.callback(run.plan.close)
+            ds = run.dataset
+            draws = {}
+
+            def capture(*args, **kwargs):
+                noise = randn(*args, **kwargs)
+                for generator, row in zip(kwargs["generator"], noise):
+                    draws.setdefault(generator.initial_seed(), []).append(row)
+                return noise
+
+            torch.manual_seed(987 if resume else 45)
+            before, py_before = torch.get_rng_state(), random.getstate()
+            with patch.object(distributions, "randn_tensor", capture):
+                ds.cache_latents(vae, batch, disk)
+            assert torch.equal(before, torch.get_rng_state()) and py_before == random.getstate()
+            assert ds.cache_stats["encoded"] == len(draws) == misses
+            assert ds.cache_stats["assets"] == (8 if resume else 12)
+            assert run.next_batch == ds.start_batch == (5 if resume else 0)
+            if not disk:
+                assert not (root / directory).exists()
+            values = {}
+            for b in range(5, run.total_batches):
+                idx, = run.schedule.local(b, 0)
+                v = run.plan[idx]
+                info = ds._info(idx, v)
+                # Freeze the original disk v1 key independently of the new helper.
+                key = fingerprint([ds.encoder_id, (v.root, v.image), run.schedule.image_digest(idx),
+                                   info.image_size, info.bucket_reso, info.resized_size])
+                seed = int(key[:16], 16) & ((1 << 63) - 1)
+                assert info.visit_latent_seed == seed and info.caption == v.caption
+                names = ["latents", "latents_flipped"] if flip else ["latents"]
+                if disk:
+                    assert Path(info.latents_npz).stem == key
+                    with np.load(info.latents_npz, allow_pickle=False) as archive:
+                        tensors = [torch.from_numpy(archive[k]) for k in names]
+                else:
+                    tensors = [getattr(info, k) for k in names]
+                if seed in draws:
+                    generator = torch.Generator().manual_seed(seed)
+                    assert len(draws[seed]) == len(names)
+                    for draw in draws[seed]:
+                        assert torch.equal(draw, torch.randn(draw.shape, generator=generator))
+                values[v.id, v.image, v.caption] = torch.stack(tensors)
+            return run, values
+
+        for flip in (False, True):
+            reference = None
+            for disk in (False, True):
+                directory = f"cache-{disk}-{flip}"
+                run, full = warm(disk, directory, 1, 12)
+                if reference is None:
+                    reference = full
+                checkpoint = root / f"state-{disk}-{flip}"
+                for b in range(5):
+                    run._observed = b + 1
+                    run.commit({"visit_batch": b}, acc)
+                run.save_state(acc, checkpoint)
+                cases = [(disk, "cold-" + directory, 1, 8), (not disk, "switch-" + directory, 1, 8),
+                         (disk, "batched-" + directory, 3, 8)]
+                if disk:
+                    idx = next(run.schedule.warm_indices(5))
+                    Path(run.dataset._info(idx, run.plan[idx]).latents_npz).unlink()
+                    cases.extend([(True, directory, 1, 1), (True, directory, 1, 0)])
+                for use_disk, folder, batch, misses in cases:
+                    _, restored = warm(use_disk, folder, batch, misses, checkpoint)
+                    assert reference.keys() == full.keys() == restored.keys() and len(restored) == 9
+                    for visit, tensor in reference.items():
+                        assert torch.equal(tensor, full[visit])
+                        # Changing batch shape may select a different CPU convolution kernel.
+                        torch.testing.assert_close(tensor, restored[visit], rtol=0, atol=0 if batch == 1 else 1e-5)
 
 
 def write_plan(root):
@@ -320,6 +451,8 @@ def check_stable():
         def inspect_batch(runtime, accelerator, batch, *models):
             boundaries.append(tuple(batch["visit_ids"]))
             check_batch(batch)
+            if batch["latents"] is not None:
+                observed.append((batch["flippeds"], batch["latents"].clone()))
             return accumulate(runtime, accelerator, batch, *models)
 
         def model(cls, layers):
@@ -336,11 +469,12 @@ def check_stable():
             forwarded.clear()
             encoded.clear()
             sample_seeds.clear()
+            observed.clear()
+            gradients.clear()
             for texts in actual_text.values():
                 texts.clear()
             args = parser.parse_args(common + extra)
-            gradients = []
-            te1.get_input_embeddings().weight.register_hook(lambda grad: gradients.append(grad.norm().item()))
+            te1.get_input_embeddings().weight.register_hook(lambda grad: gradients.append(grad.detach().clone()))
             with ExitStack() as stack:
                 for target, name, value in (
                     (sdxl, "load_target_model", load_model),
@@ -359,10 +493,11 @@ def check_stable():
                     final.assert_not_called()
             presented = [identity for batch in boundaries for identity in batch]
             assert sum(forwarded) == len(presented)
-            assert any(gradients) == (bool(presented) and args.train_text_encoder)
+            assert any(g.norm().item() for g in gradients) == (bool(presented) and args.train_text_encoder)
+            views = 2 if args.flip_aug else 1
             if args.cache_latents and not args.resume:
-                assert len(encoded) == expected_encodes, (encoded, expected_encodes)
-            assert len(sample_seeds) == (len(encoded) if args.cache_latents_to_disk else 0)
+                assert len(encoded) == expected_encodes * views, (encoded, expected_encodes)
+            assert len(sample_seeds) == (len(encoded) if args.cache_latents else 0)
             if args.max_data_loader_n_workers == 0:
                 for texts in actual_text.values():
                     assert texts == [records[identity]["caption"] for identity in presented]
@@ -373,6 +508,7 @@ def check_stable():
         actual_text = {tok.pad_token_id: [] for tok in tokenizers}
         assert len(actual_text) == 2
         boundaries, forwarded, encoded, sample_seeds = [], [], [], []
+        observed, gradients = [], []
         for length in (75, 150, 225):
             options = ["--output_dir", str(root / str(length))]
             if length != 75:
@@ -394,7 +530,7 @@ def check_stable():
                     "version": 1, "optimizer_profiles": {"main": {"type": "AdamW", "args": {}}},
                     "components": components,
                 }), encoding="utf-8")
-                options.extend(["--save_state", "--save_every_n_steps", "1", "--save_every_n_epochs", "1",
+                options.extend(["--save_state", "--flip_aug", "--save_every_n_steps", "1", "--save_every_n_epochs", "1",
                                 "--parameter_policy_config", str(policy)])
             # Seven visits share three assets. The disk run reuses the first step's image.
             complete, steps = run(options, expected_encodes=2 if length == 150 else 3)
@@ -418,10 +554,17 @@ def check_stable():
             runtime.plan.close()
             if length == 225:
                 step_one = root / "225" / "at-step00000001-state"
+                reference = observed[2:]
+                first_update = torch.stack(gradients[2:4]).sum(0)
                 assert (root / "225" / "epoch-000001-state" / "dts_visit_progress.json").is_file()
                 resumed, total = run(options + ["--resume", str(step_one), "--output_dir", str(root / "restart"),
                                                 "--max_data_loader_n_workers", "2", "--persistent_data_loader_workers"])
                 assert resumed == complete[2:] and total == steps
+                assert len(reference) == len(observed) == len(gradients) == len(resumed)
+                for (sides, latents), (actual, tensor) in zip(reference, observed):
+                    assert sides == actual
+                    torch.testing.assert_close(latents, tensor, rtol=0, atol=0)
+                torch.testing.assert_close(first_update, torch.stack(gradients[:2]).sum(0), rtol=0, atol=0)
                 end = root / "225" / "last-state"
                 for state, expected in ((step_one, 1), (end, steps), (root / "restart/last-state", steps)):
                     scheduler = torch.load(state / "scheduler.bin", map_location="cpu", weights_only=True)
@@ -433,5 +576,7 @@ def check_stable():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--stable"]:
         check_stable()
+    elif sys.argv[1:] == ["--posteriors"]:
+        check_posteriors()
     else:
         unittest.main()

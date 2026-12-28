@@ -1,17 +1,19 @@
 """Visit Plan warm-up, integrity and compatibility tests without production weights."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 import torch
 
-from mikazuki.visit_plan import validate_config
-from mikazuki.visit_plan_runtime import VisitRuntime
+from mikazuki.visit_plan import fingerprint, validate_config
+from mikazuki.visit_plan_runtime import STATE_FILE, VisitRuntime
 from tests.test_visit_plan import config, write
 from tests.test_visit_plan_ddp import _Base
 from tests.test_visit_plan_progress import AcceleratorStub
@@ -124,7 +126,7 @@ class PersistentLatents(unittest.TestCase):
         self.warm(12)
         self.records[0]["caption"] = "other text"
         write(self.root, self.records, self.manifest)
-        self.warm(0)
+        self.warm(0, learning_rate=0.0001, output_dir=str(self.root / "new-task"))
         Image.new("RGB", (64, 64), "red").save(self.root / "1.png")
         self.warm(1)
         self.assertEqual(self.model.calls, ["1.png"])
@@ -157,13 +159,15 @@ class PersistentLatents(unittest.TestCase):
     def test_resume_only_warms_remaining_windows(self):
         run = self.runtime()
         acc = AcceleratorStub()
+        self.model.calls = []
+        run.dataset.cache_latents(self.model, 2, True)
         while run.next_batch < 28:
             run._observed = run.next_batch + 1
             run.commit({"visit_batch": run.next_batch}, acc)
         before = run.progress()
         checkpoint = self.root / "state"
         run.save_state(acc, checkpoint)
-        resumed = self.runtime(resume=str(checkpoint))
+        resumed = self.runtime(resume=str(checkpoint), visit_latent_cache_dir=str(self.root / "cold"))
         self.model.calls = []
         resumed.dataset.cache_latents(self.model, 2, True)
         expected = {run.plan[i].image for i in run.schedule.order[28:]}
@@ -171,6 +175,47 @@ class PersistentLatents(unittest.TestCase):
         self.assertEqual(before, resumed.progress())
         for i in range(28, 30):
             self.assertEqual(resumed.dataset[i]["visit_ids"], [run.plan[run.schedule.order[i]].id])
+
+    def test_sdxl_resume_requires_known_sampling_and_matching_encoder(self):
+        # Prior releases wrote identical schedules for all three modes.
+        acc = AcceleratorStub()
+        online = dict(cache_latents=False, cache_latents_to_disk=False, visit_latent_cache_dir=None)
+        memory = online | dict(cache_latents=True)
+        for mode, opts in (("online", online), ("memory", memory), ("disk", {})):
+            run = self.runtime(**opts)
+            if mode != "online":
+                self.model.calls = []
+                run.dataset.cache_latents(self.model, 1, mode == "disk")
+            run._observed = 1
+            run.commit({"visit_batch": 0}, acc)
+            folder = self.root / mode
+            run.save_state(acc, folder)
+            self.assertEqual(self.runtime(resume=folder, **opts).progress(), run.progress())
+            incompatible = memory if mode == "online" else online
+            with self.assertRaisesRegex(ValueError, "SDXL latent sampling"):
+                self.runtime(resume=folder, **incompatible)
+            if mode == "disk":
+                resumed = self.runtime(resume=folder, **memory)
+                self.model.calls = []
+                self.model.factor.add_(1)
+                with self.assertRaisesRegex(ValueError, "encoder changed"):
+                    resumed.dataset.cache_latents(self.model)
+                self.assertEqual(self.model.calls, [])
+            state = folder / STATE_FILE
+            record = json.loads(state.read_text(encoding="utf-8"))
+            for marker in (None, "future-version"):
+                record.pop("progress_sha256")
+                record.pop("sdxl_latent_sampling", None)
+                record.pop("sdxl_latent_encoder", None)
+                if marker:
+                    record["sdxl_latent_sampling"] = marker
+                record["progress_sha256"] = fingerprint(record)
+                state.write_text(json.dumps(record), encoding="utf-8")
+                with self.subTest(mode=mode, marker=marker), patch(
+                    "mikazuki.visit_plan_runtime.VisitPlan", side_effect=AssertionError("scanned the plan")
+                ):
+                    with self.assertRaisesRegex(ValueError, "SDXL latent sampling.*original trainer.*weights only"):
+                        self.runtime(resume=folder, **opts)
 
     def test_malformed_encodes_never_published(self):
         for bad in (dict(latents=np.zeros((1, 8, 8), np.float32)),

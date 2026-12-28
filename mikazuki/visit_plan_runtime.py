@@ -15,8 +15,17 @@ import uuid
 import torch
 
 from .visit_plan import VisitPlan, VisitSchedule, validate_config, fingerprint, _require
+from .visit_latent_cache import FORMAT, LatentStore, cache_root, encoder_identity, latent_key
 
 STATE_FILE = "dts_visit_progress.json"
+SDXL_CACHED = "per-image-v1"
+SDXL_ONLINE = "online-v1"
+
+
+def _sdxl_sampling(backend, config):
+    if backend == "sdxl-finetune":
+        return SDXL_CACHED if config.get("cache_latents_to_disk") or config.get("cache_latents") else SDXL_ONLINE
+    return None
 
 
 def _verbatim(subset, caption):
@@ -58,8 +67,10 @@ class VisitDataset(torch.utils.data.Dataset):
         self.base.process_caption = _verbatim
         self.memory = {}
         self.disk = None
-        from .visit_latent_cache import cache_root
         self.cache_dir = cache_root(vars(args))
+        self.cache_to_disk = bool(getattr(args, "cache_latents_to_disk", False))
+        self.sdxl_sampling = _sdxl_sampling(backend, vars(args))
+        self.encoder_id = None
         self.backend = backend
         self.interpolation = getattr(args, "resize_interpolation", None)
         self.store = None
@@ -101,8 +112,12 @@ class VisitDataset(torch.utils.data.Dataset):
         info.image_size = tuple(self.schedule.sizes[2*index:2*index+2])
         info.bucket_reso, info.resized_size = self.schedule.buckets.select(*info.image_size)
         info.resize_interpolation = getattr(self.base, "resize_interpolation", None)
-        if self.store:
-            info.latents_npz = str(self.store.path_for(info, key, self.schedule.image_digest(index)))
+        if self.encoder_id:
+            digest = latent_key(self.encoder_id, info, key, self.schedule.image_digest(index))
+            if self.store:
+                info.latents_npz = str(self.store.path_for(digest))
+            if not self._anima:
+                info.visit_latent_seed = int(digest[:16], 16) & ((1 << 63) - 1)
         return info
 
     def _rank_results(self, value):
@@ -113,25 +128,31 @@ class VisitDataset(torch.utils.data.Dataset):
         return results
 
     def _cache(self, disk, limit, encode, model):
-        from .visit_latent_cache import FORMAT, LatentStore, encoder_identity
-
         _require(self.is_latent_cacheable(), "cache_latents incompatible with crop/color augmentation")
         _require(type(limit) is int and limit > 0, "vae_batch_size must be positive")
-        if disk:
+        if disk or not self._anima:
             error, identity = None, None
             try:
                 identity = encoder_identity(
                     model, self.backend, self.plan.source_variant, flip=self.subset.flip_aug,
                     alpha=self.subset.alpha_mask, interpolation=self.interpolation,
                 )
+                if not self._anima:
+                    _require(self.sdxl_sampling == SDXL_CACHED and disk == self.cache_to_disk,
+                             "SDXL latent cache mode differs from configuration")
+                    _require(self.encoder_id in (None, identity),
+                             "SDXL latent encoder changed since checkpoint; restore the original VAE and settings "
+                             "or load weights only to start a new run")
             except Exception as exc:
                 error = f"rank {self.rank}: {exc}"
             results = self._rank_results((error, identity))
             errors = [msg for msg, _ in results if msg]
             _require(not errors, f"cannot verify latent encoder: {errors}")
             _require(len({key for _, key in results}) == 1, "ranks disagree on latent encoder")
+            self.encoder_id = identity
+        if disk:
             self.disk = self.cache_dir / FORMAT / identity[:24]
-            self.store = LatentStore(self.disk, identity, self._anima, self.subset.flip_aug, self.subset.alpha_mask)
+            self.store = LatentStore(self.disk, self._anima, self.subset.flip_aug, self.subset.alpha_mask)
 
         self.cache_stats = dict(assets=0, hits=0, encoded=0, invalid=0)
         indices = enumerate(self.schedule.warm_indices(self.start_batch))
@@ -168,12 +189,12 @@ class VisitDataset(torch.utils.data.Dataset):
             work = []
             try:
                 for idx, asset, info in pending:
+                    if self.encoder_id:
+                        info.image = LatentStore.verified_image(info, schedule.image_digest(idx), self.subset.alpha_mask)
                     if store:
-                        info.image = store.verified_image(info, schedule.image_digest(idx))
                         target = Path(info.latents_npz)
                         temp = store.temporary(target)
                         info.latents_npz = str(temp)
-                        info.visit_latent_seed = int(target.stem[:16], 16) & ((1 << 63) - 1)
                         work.append((temp, target, info))
                 encode([info for _, _, info in pending])
                 if store:
@@ -240,6 +261,12 @@ class VisitDataset(torch.utils.data.Dataset):
         visits = [self.plan[i] for i in indices]
         keys = list(range(len(visits)))
         view.image_data = {k: self._info(i, v) for k, i, v in zip(keys, indices, visits)}
+        if self.sdxl_sampling == SDXL_CACHED and self.subset.flip_aug:
+            # A new loader after resume has a different worker RNG position.
+            # Pick a side per visit, not per worker or per cached image.
+            for k, visit in zip(keys, visits):
+                digest = fingerprint(["sdxl-flip-v1", self.schedule.seed, visit.id])
+                view.image_data[k].visit_flip = int(digest[:2], 16) < 128
         view.image_to_subset = dict.fromkeys(keys, self.subset)
         view.bucket_manager = SimpleNamespace(buckets=[keys])
         view.buckets_indices = [SimpleNamespace(bucket_index=0, bucket_batch_size=len(keys), batch_index=0)]
@@ -273,6 +300,10 @@ class VisitRuntime:
     def __init__(self, args, backend, *, dataset_module, tokenizer=None):
         config = vars(args)
         validate_config(config, backend)
+        # Reject ambiguous SDXL states before indexing a potentially huge plan.
+        folder = Path(args.resume) if getattr(args, "resume", None) else None
+        if folder is not None:
+            saved = self._read_progress(folder, _sdxl_sampling(backend, config))
         self.plan = VisitPlan(args.visit_plan_config)
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
@@ -285,8 +316,8 @@ class VisitRuntime:
         self.workers = min(getattr(args, "max_data_loader_n_workers", 0) or 0, os.cpu_count() or 1)
         self.persistent = bool(getattr(args, "persistent_data_loader_workers", False) and self.workers)
         self.global_step = self.next_batch = self.consumed_windows = 0
-        if getattr(args, "resume", None):
-            self._restore(Path(args.resume))
+        if folder is not None:
+            self._restore(folder, saved)
         self.dataset.start_batch = self.next_batch
         self._observed = self.next_batch
         if self.rank == 0:
@@ -304,7 +335,9 @@ class VisitRuntime:
             # Equal counts alone do not imply equal schedules. Check before caching,
             # before the first batch, and before publishing a distributed snapshot.
             identities = [None] * self.world_size
-            torch.distributed.all_gather_object(identities, fingerprint(self.progress()))
+            # Ranks must agree on who warms the cache within a run. The next
+            # run can switch memory/disk because both use identical sampling.
+            torch.distributed.all_gather_object(identities, fingerprint([self.progress(), self.dataset.cache_to_disk]))
             _require(len(set(identities)) == 1, "ranks disagree on plan, images, schedule or checkpoint progress")
 
     def dataloader(self, accelerator):
@@ -362,18 +395,41 @@ class VisitRuntime:
     def progress(self):
         sch = self.schedule
         cycle = (self.plan[sch.order[sch.starts[self.next_batch]]].cycle if self.next_batch < len(sch) else None)
-        return dict(version=1, traversal=1, plan_fingerprint=self.plan.fingerprint,
-                    schedule_fingerprint=sch.fingerprint, schedule=sch.details, cycle=cycle,
-                    next_batch=self.next_batch, committed_visits=sch.starts[self.next_batch],
-                    consumed_windows=self.consumed_windows, global_step=self.global_step,
-                    remaining_visits=len(self.plan) - sch.starts[self.next_batch])
+        state = dict(version=1, traversal=1, plan_fingerprint=self.plan.fingerprint,
+                     schedule_fingerprint=sch.fingerprint, schedule=sch.details, cycle=cycle,
+                     next_batch=self.next_batch, committed_visits=sch.starts[self.next_batch],
+                     consumed_windows=self.consumed_windows, global_step=self.global_step,
+                     remaining_visits=len(self.plan) - sch.starts[self.next_batch])
+        if self.dataset.sdxl_sampling:
+            state["sdxl_latent_sampling"] = self.dataset.sdxl_sampling
+            if self.dataset.sdxl_sampling == SDXL_CACHED:
+                state["sdxl_latent_encoder"] = self.dataset.encoder_id
+        return state
 
-    def _restore(self, folder):
+    @staticmethod
+    def _read_progress(folder, sampling):
         progress = folder / STATE_FILE
         _require(progress.is_file(), f"missing {STATE_FILE}; load weights only to start a new run")
         data = json.loads(progress.read_text(encoding="utf-8"))
         checksum = data.pop("progress_sha256", None)
         _require(checksum == fingerprint(data), "checkpoint progress checksum mismatch")
+        if sampling:
+            # Old SDXL states did not distinguish sequential, per-image and
+            # online sampling. Even a matching schedule cannot disambiguate.
+            _require(data.get("sdxl_latent_sampling") == sampling,
+                     "SDXL latent sampling scheme missing or changed; exact resume cannot be guaranteed. "
+                     "Use the original trainer and cache settings or load weights only to start a new run")
+            if sampling == SDXL_CACHED:
+                encoder = data.get("sdxl_latent_encoder")
+                _require(isinstance(encoder, str) and len(encoder) == 64 and all(c in "0123456789abcdef" for c in encoder),
+                         "missing or invalid SDXL latent encoder identity")
+        return data
+
+    def _restore(self, folder, data):
+        # The trainer loads the VAE later. Check its identity in _cache before
+        # accepting any disk hits or sampling the first remaining image.
+        if self.dataset.sdxl_sampling == SDXL_CACHED:
+            self.dataset.encoder_id = data["sdxl_latent_encoder"]
         _require(data.get("plan_fingerprint") == self.plan.fingerprint, "plan fingerprint changed")
         if data.get("schedule_fingerprint") != self.schedule.fingerprint:
             changed = [key for key, value in self.schedule.details.items()
@@ -417,6 +473,8 @@ class VisitRuntime:
     def save_state(self, accelerator, state_dir):
         from accelerate.utils import broadcast_object_list
         self.verify_ranks(accelerator)
+        _require(self.dataset.sdxl_sampling != SDXL_CACHED or self.dataset.encoder_id,
+                 "missing SDXL latent encoder identity before saving state")
         path = Path(state_dir)
         tmp_name = [str(path.with_name("." + path.name + "-" + uuid.uuid4().hex)) if self.rank == 0 else None]
         if self.world_size > 1:
