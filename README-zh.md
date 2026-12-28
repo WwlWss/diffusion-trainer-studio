@@ -18,12 +18,13 @@ _✨ 多架构 Diffusion 模型训练工作台 ✨_
   <a href="README.md">English README</a>
 </p>
 
-Diffusion Trainer Studio（DTS）是一套用于 LoRA 训练和全参微调的 WebUI，基于秋葉的 [LoRA-scripts / SD-Trainer](https://github.com/Akegarasu/lora-scripts) 和 [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) 开发。DTS 在训练页面里增加了两项可以独立使用的控制。
+Diffusion Trainer Studio（DTS）是一套用于 LoRA 训练和全参微调的 WebUI，基于秋葉的 [LoRA-scripts / SD-Trainer](https://github.com/Akegarasu/lora-scripts) 和 [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) 开发。你可以分别控制参数更新方式和训练样本来源。
 
 | 你想做什么 | 从这里开始 |
 | --- | --- |
 | 只训练部分 LoRA，给不同组件设不同学习率，或在同一次训练中搭配 Muon 和 AdamW | [Component 按组件训练](#component-按组件训练) |
 | 给一张图同时准备自然语言和标签，按 7∶3 抽取，只打乱标签 | [Multi-Caption 一图多提示词](#multi-caption-一图多提示词) |
+| 在 Anima、SDXL 全参训练中预排每张图展示几次、每次使用哪条原文，分桶和续训后保持对应关系 | [Visit Plan 逐次展示计划](docs/visit-plan.md) |
 
 [支持的模型](#主要训练工作流) · [安装与独立训练环境](#安装) · [启动 WebUI](#启动-webui)
 

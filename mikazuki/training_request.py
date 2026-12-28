@@ -255,6 +255,14 @@ def prepare_request_config(
         return prepared
 
     train_utils.fix_config_types(config)
+    using_plan = config.get("dataset_source") == "visit_plan" or (
+        not config.get("dataset_source") and "visit_plan_config" in config
+    )
+    if using_plan:
+        if str(config.get("caption_mode") or "standard").lower() not in {"standard", "off"}:
+            raise ValueError("Visit Plan 不支持 caption_mode=multi，请关闭 Multi-Caption。")
+        if config.get("enable_preview") and config.get("randomly_choice_prompt"):
+            raise ValueError("Visit Plan 不能通过 randomly_choice_prompt 抽取目录 TXT，请改用固定预览 Prompt。")
     normalize_parameter_policy_editor_state(config)
     policy_path, policy_sidecars, policy = build_parameter_policy_sidecar(config, page_type)
     if policy is None and admission_intent.experimental_full_bf16_ack:
@@ -276,7 +284,7 @@ def prepare_request_config(
     # Start. Step 6F evaluates all runtime blockers first; launch-only Anima
     # materialization/finalization happens later in the API after read-only
     # asset validation succeeds.
-    effective_launch = launch and policy is None
+    effective_launch = launch and policy is None and not using_plan
     prepared = prepare_training_config(
         config,
         page_train_type=page_type,

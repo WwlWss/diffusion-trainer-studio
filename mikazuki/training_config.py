@@ -16,6 +16,7 @@ from mikazuki.anima_effective_config import prepare_anima_config, validate_post_
 from mikazuki.full_trainer_contract import normalize_validate_flux_full, normalize_validate_sdxl_full
 from mikazuki.sd3_resume_ui import normalize_sd3_training_duration, validate_sd3_resume_gpu_selection
 from mikazuki.training_gui_args import normalize_numeric_fields
+from mikazuki.training_data_contract import normalize_visit_plan_budget, validate_visit_plan_config
 from mikazuki.training_gui_semantics import (
     apply_raw_gui_semantics,
     apply_ui_custom_overrides,
@@ -107,8 +108,8 @@ def _strip_network_training_keys(config: dict) -> None:
 
 def _resolve_requested_backend(config: dict, page_train_type: str | None) -> str:
     embedded = config.pop("model_train_type", None)
-    requested = PAGE_BACKEND_MAP.get(page_train_type or "", page_train_type)
-    return str(requested or embedded or "sd-lora")
+    requested = page_train_type or embedded or "sd-lora"
+    return str(PAGE_BACKEND_MAP.get(requested, requested))
 
 
 def _enforce_page_discriminators(config: dict, requested: str) -> None:
@@ -221,6 +222,19 @@ def prepare_training_config(
     warnings: list[str] = []
     gpu_ids = config.pop("gpu_ids", None)
     requested = _resolve_requested_backend(config, page_train_type)
+    selected_plan = config.get("dataset_source") == "visit_plan"
+    if selected_plan or "visit_plan_config" in config:
+        normalize_dataset_source(config)
+    overrides = config.get("__ui_custom_overrides")
+    normalize_visit_plan_budget(config, overrides)
+    validate_visit_plan_config(config, requested, overrides)
+    if "visit_plan_config" in config:
+        if requested == "anima-finetune":
+            config.setdefault("anima_model_variant", "2.9b")
+        elif selected_plan and (page_train_type or embedded) == "sdxl-full":
+            config.setdefault("max_token_length", 225)
+        if "max_train_steps" not in config:
+            config.setdefault("max_train_epochs", 1)
     _enforce_page_discriminators(config, requested)
     effective_train_type, trainer_file = resolve_backend(config, requested)
 
@@ -270,6 +284,11 @@ def prepare_training_config(
     # trainer values, but it may not bypass page routing or trainer invariants.
     apply_ui_custom_overrides(config)
     _post_override_normalize(config, effective_train_type, warnings)
+    if "visit_plan_config" in config:
+        validate_visit_plan_config(config, effective_train_type)
+        if effective_train_type == "sdxl-finetune" and config.get("max_token_length") == 75:
+            # stable represents the one-block (75 content tokens) path by omission.
+            config.pop("max_token_length")
     if effective_train_type == "sd3-lora":
         validate_sd3_resume_gpu_selection(config, gpu_ids)
 

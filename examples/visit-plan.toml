@@ -1,0 +1,15 @@
+# Run "python -m tools.visit_plan example demo-visits" once from the repository root.
+visit_plan_config = "demo-visits/plan.json"
+resolution = "128,128"
+enable_bucket = true
+min_bucket_reso = 64
+max_bucket_reso = 256
+bucket_reso_steps = 32
+train_batch_size = 1
+gradient_accumulation_steps = 2
+seed = 42
+max_train_epochs = 1
+cache_text_encoder_outputs = false
+cache_text_encoder_outputs_to_disk = false
+save_state = true
+save_every_n_steps = 1

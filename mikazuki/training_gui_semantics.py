@@ -6,6 +6,7 @@ arguments. The legacy frontend must never run parseParams()/checkParams() first.
 
 from __future__ import annotations
 
+from mikazuki.training_data_contract import validate_visit_plan_path
 from mikazuki.training_gui_args import (
     _arg_key,
     _as_bool,
@@ -100,9 +101,21 @@ def normalize_common_dataloader(config: dict) -> None:
 
 def normalize_dataset_source(config: dict) -> None:
     source = config.pop("dataset_source", None)
+    if source not in (None, "", "folder", "config", "standard", "visit_plan"):
+        raise ValueError("dataset_source 只能是 folder / config / standard / visit_plan。")
+    if source in ("folder", "config", "standard"):
+        config.pop("visit_plan_config", None)
+    elif source == "visit_plan" or "visit_plan_config" in config:
+        validate_visit_plan_path(config)
+        # Only the old form's hidden default is disposable. Trainer TOML
+        # and explicit custom overrides never receive this exemption.
+        if source == "visit_plan" and config.get("train_data_dir") == "./train/aki":
+            config.pop("train_data_dir")
+        for key in ("train_data_dir", "reg_data_dir", "dataset_config", "in_json", "dataset_class"):
+            if config.get(key) in (None, ""):
+                config.pop(key, None)
+        return
     has_config = bool(config.get("dataset_config"))
-    if source not in (None, "") and str(source) not in {"folder", "config"}:
-        raise ValueError("dataset_source 只能是 folder / config。")
     if str(source) == "config" and not has_config:
         raise ValueError("dataset_source=config 时必须填写 dataset_config。")
     if str(source) == "folder":

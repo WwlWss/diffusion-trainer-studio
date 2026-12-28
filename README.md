@@ -18,12 +18,13 @@ _✨ A unified training studio for diffusion models. ✨_
   <a href="README-zh.md">中文 README</a>
 </p>
 
-Diffusion Trainer Studio (DTS) is a WebUI for LoRA training and full finetuning built on Akegarasu’s [LoRA-scripts / SD-Trainer](https://github.com/Akegarasu/lora-scripts) and [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts). DTS adds two independent controls to the training form.
+Diffusion Trainer Studio (DTS) is a WebUI for LoRA training and full finetuning built on Akegarasu’s [LoRA-scripts / SD-Trainer](https://github.com/Akegarasu/lora-scripts) and [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts). Choose how to update parameters and how to supply training examples.
 
 | What do you want to do? | Start here |
 | --- | --- |
 | Train selected adapters, set different learning rates, or use Muon and AdamW in the same run | [Component training](#component-training) |
 | Give one image both a sentence and tags, sample them at a 70/30 ratio and shuffle only the tags | [Multi-Caption](#multi-caption) |
+| Schedule exact captions per exposure, including repeats, buckets and resumable cycles in Anima and SDXL full finetuning | [Visit Plan](docs/visit-plan.md) |
 
 [Supported models](#training-workflows) · [Installation and optional environments](#installation) · [Start the WebUI](#start-the-webui)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 
 
@@ -31,6 +32,53 @@ def normalize_optional_dataset_paths(config: dict) -> None:
             config.pop(key, None)
 
 
+def validate_visit_plan_path(config: dict) -> None:
+    """Validate the reference without touching an unmounted filesystem."""
+    path = config.get("visit_plan_config")
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("Visit Plan 需要填写 visit_plan_config 本地清单文件路径。")
+
+
+def normalize_visit_plan_budget(config: dict, overrides: dict | None) -> None:
+    """Compile quoted GUI integers before validating or reloading the numeric controls."""
+    if "visit_plan_config" not in config:
+        return
+    for source in (config, overrides or {}):
+        for key in ("train_batch_size", "gradient_accumulation_steps", "max_train_steps", "max_train_epochs"):
+            value = source.get(key)
+            if isinstance(value, str) and value.isdecimal():
+                source[key] = int(value)
+
+
+def validate_visit_plan_config(config: dict, train_type: str, overrides: dict | None = None) -> None:
+    """Check routing before any backend can discard conflicting fields."""
+    active = "visit_plan_config" in config or config.get("dataset_source") == "visit_plan"
+    overrides = overrides or {}
+    if active and "gpu_ids" in overrides:
+        raise ValueError("Visit Plan 请通过显卡设置选择 gpu_ids，不能在自定义参数中覆盖启动卡数。")
+    if (
+        "visit_plan_config" in overrides
+        or (active and "dataset_source" in overrides)
+        or overrides.get("dataset_source") == "visit_plan"
+    ):
+        raise ValueError("请通过数据集来源设置 dataset_source / visit_plan_config，不能在自定义参数中切换 Visit Plan。")
+    effective = {key: value for key, value in config.items() if key != "__ui_custom_overrides"}
+    effective.update(overrides)
+    # sd-scripts flattens TOML tables into the argparse namespace, where
+    # they could shadow an already validated source or cache setting.
+    for key, value in effective.items():
+        if isinstance(value, dict) and (
+            active or "visit_plan_config" in value or value.get("dataset_source") == "visit_plan"
+        ):
+            raise ValueError(f"Visit Plan 仅支持顶层参数。请将 [{key}] 中的参数移到 TOML 顶层。")
+    if not active:
+        return
+    from mikazuki.visit_plan import validate_config
+
+    validate_visit_plan_path(effective)
+    validate_config(effective, train_type)
+
+
 def validate_dataset_source(
     config: dict,
     effective_train_type: str,
@@ -41,6 +89,12 @@ def validate_dataset_source(
 ) -> None:
     """Validate the selected dataset source without modifying user files."""
     normalize_optional_dataset_paths(config)
+
+    if "visit_plan_config" in config or config.get("dataset_source") == "visit_plan":
+        validate_visit_plan_config(config, effective_train_type)
+        if not is_file(os.path.expanduser(config["visit_plan_config"])):
+            raise ValueError(f"visit_plan_config 清单文件不存在: {config['visit_plan_config']}")
+        return
 
     dataset_class = config.get("dataset_class")
     if dataset_class:

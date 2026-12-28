@@ -11,6 +11,7 @@ from typing import Literal
 
 import toml
 from fastapi import Request
+from fastapi.concurrency import run_in_threadpool
 
 import mikazuki.app.api as legacy_api
 from mikazuki.anima_effective_config import materialize_anima_launch_side_effects
@@ -56,7 +57,9 @@ router.routes[:] = [
     route
     for route in router.routes
     if not (
-        getattr(route, "path", None) in {"/run", "/training/preview", "/training/export", "/training/rehydrate"}
+        getattr(route, "path", None) in {
+            "/run", "/training/preview", "/training/export", "/training/rehydrate", "/training/visit-plan/preflight",
+        }
         and "POST" in getattr(route, "methods", set())
     )
 ]
@@ -156,8 +159,55 @@ def _prepared_parameter_policy_preview(prepared) -> dict | None:
     )
 
 
+def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
+    """Summarize effective options. Only explicit preflight reads the plan."""
+    config = prepared.config
+    if prepared.train_type == "sdxl-finetune":
+        tokens = config.get("max_token_length") or 75
+        lengths = {"CLIP-L": tokens, "CLIP-bigG": tokens}
+        tokenizer = f"CLIP-L / CLIP-bigG 各 {tokens} 个内容 token（{tokens // 75} × 77）"
+    else:
+        lengths = {"Qwen3": config.get("qwen3_max_token_length", 512), "T5": config.get("t5_max_token_length", 512)}
+        tokenizer = f"Qwen3 {lengths['Qwen3']} / T5 {lengths['T5']}"
+    latent = "disk" if config.get("cache_latents_to_disk") else "memory" if config.get("cache_latents") else "off"
+    values = {
+        "train_type": prepared.train_type, "visit_plan_config": config["visit_plan_config"],
+        "token_lengths": lengths, "text_encoder_cache": "off", "latent_cache": latent,
+        "train_batch_size": config.get("train_batch_size", 1), "world_size": len(prepared.gpu_ids or []) or 1,
+        "gradient_accumulation_steps": config.get("gradient_accumulation_steps", 1),
+        "max_train_steps": config.get("max_train_steps"), "checked": inspection is not None,
+        "fingerprint": None, "cycle_counts": None, "source_variant": None, "total_visits": None, "budget": None,
+        **(inspection or {}),
+    }
+    counts = values["cycle_counts"]
+    cycles = "、".join(f"第 {i} 轮 {n}" for i, n in enumerate(counts, 1)) if counts else "未检查"
+    limit = f"上限 {values['max_train_steps']} 步" if values["max_train_steps"] else "遍历一次"
+    budget = values["budget"]
+    budget_text = "分桶后预算 未检查"
+    if budget:
+        budget_text = (
+            f"每卡 {budget['planned_batches_per_rank']} 批 · 占位 {budget['placeholders']} · "
+            f"优化步 {budget['optimizer_steps']} / {budget['full_optimizer_steps']}\n"
+            f"有效展示 {budget['scheduled_visits']} / {budget['total_visits']}"
+        )
+        if budget["truncated"]:
+            budget_text += f" · 将提前结束，剩余 {budget['remaining_visits']} 次展示"
+    values["summary"] = "\n".join((
+        f"Visit Plan · {prepared.train_type} · 使用计划原文，不额外抽选、丢词或重复",
+        f"计划指纹 {values['fingerprint'] or '未检查'}",
+        f"源图版本 {values['source_variant'] or '未检查'} · 展示数 {cycles}",
+        f"分词长度 {tokenizer} · 文本缓存 off · VAE latent 缓存 {latent}",
+        f"1 epoch 包含全部轮次 · {limit} · 每卡 batch {values['train_batch_size']} × "
+        f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}",
+        budget_text,
+    ))
+    return values
+
+
 def _prepared_payload(prepared) -> dict:
     toml_text = toml.dumps(prepared.config)
+    if prepared.config.get("visit_plan_config"):
+        toml_text = "# Visit Plan · 1 epoch 遍历全部 cycle 一次，max_train_steps 只能限制步数，不能重放。\n" + toml_text
     sidecars = [{"path": path, "content": content} for path, content in prepared.sidecars.items()]
     bundle = {
         "format": "dts-training-bundle-v1",
@@ -174,6 +224,8 @@ def _prepared_payload(prepared) -> dict:
         "sidecars": sidecars,
         "bundle": json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
     }
+    if prepared.config.get("visit_plan_config"):
+        payload["visit_plan"] = _visit_plan_preview(prepared)
     policy_preview = _prepared_parameter_policy_preview(prepared)
     admission = prepared.admission
     if policy_preview is not None:
@@ -288,6 +340,26 @@ async def preview_training_config(request: Request):
     return APIResponseSuccess(message="preview ready", data=payload)
 
 
+@router.post("/training/visit-plan/preflight")
+async def preflight_visit_plan(request: Request):
+    """Read local plan data independently of trainer, model and GPU admission."""
+    try:
+        page_type, config, _ = _decode_training_admission_request(await request.body(), purpose="preview")
+        prepared = prepare_request_config(config, page_type, launch=False)
+        validate_prepared_config(prepared, False)
+        if not prepared.config.get("visit_plan_config"):
+            raise ValueError("请先选择 Visit Plan 并填写 visit_plan_config。")
+        from mikazuki.visit_plan import preflight
+
+        payload = _prepared_payload(prepared)
+        inputs = dict(prepared.config, world_size=payload["visit_plan"]["world_size"])
+        inspection = await run_in_threadpool(preflight, inputs, prepared.train_type, inspect_images=True)
+        payload["visit_plan"] = _visit_plan_preview(prepared, inspection)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        return APIResponseFail(message=str(exc), data={"stage": "visit-plan-preflight"})
+    return APIResponseSuccess(message="Visit Plan 预检完成", data=payload)
+
+
 @router.post("/training/export")
 async def export_training_config(request: Request):
     try:
@@ -353,11 +425,10 @@ async def create_toml_file(request: Request):
             admission_intent=admission_intent,
             admission_purpose="start",
         )
-        component_start = bool(prepared.config.get("parameter_policy_config"))
+        # Both features can require a staged Anima runtime. Do not create
+        # the runtime or output folders until asset checks have succeeded.
+        component_start = bool(prepared.config.get("parameter_policy_config") or prepared.config.get("visit_plan_config"))
         if component_start:
-            # Step 6F keeps blocked/invalid Component Start requests free of
-            # launch side effects. Validate model/assets/dataset first, then
-            # materialize any staged Anima trainer and launch-only directories.
             validate_prepared_config(prepared, True, check_trainer=False)
             prepare_runtime_trainer(prepared)
             validate_prepared_trainer(prepared)

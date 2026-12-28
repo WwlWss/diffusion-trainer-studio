@@ -6,12 +6,14 @@ Schema.intersect([
         resume: Schema.string().role("filepicker", { type: "folder" }).description("从 save_state 恢复训练"),
     }).description("SDXL 全参微调模型"),
 
-    Schema.object({
+    SHARED_SCHEMAS.FULL_DATASET_SOURCE({
         train_data_dir: Schema.string().role("filepicker", { type: "folder" }).default("./train/aki").description("普通目录数据集；dataset_config 存在时由其覆盖"),
         reg_data_dir: Schema.string().role("filepicker", { type: "folder" }).description("可选正则化数据集"),
         dataset_config: Schema.string().role("filepicker", { type: "file" }).description("可选：kohya dataset config TOML/JSON；设置后忽略 train_data_dir 与 in_json"),
         in_json: Schema.string().role("filepicker", { type: "file" }).description("可选：fine-tuning metadata JSON；仍需 train_data_dir；dataset_config 存在时会被忽略"),
         prior_loss_weight: Schema.number().step(0.1).default(1.0).description("正则化 prior loss 权重"),
+    }),
+    Schema.object({
         resolution: Schema.string().default("1024,1024").description("训练分辨率"),
         enable_bucket: Schema.boolean().default(true).description("启用 aspect-ratio bucket"),
         min_bucket_reso: Schema.number().default(256).description("最小 bucket 分辨率"),
@@ -24,10 +26,10 @@ Schema.intersect([
     }).description("数据集设置"),
 
     Schema.object({
-        max_token_length: Schema.number().min(75).step(75).default(225).description("SDXL tokenizer 最大 token 长度；Standard 与 Multi 共用"),
+        max_token_length: Schema.number().min(75).max(225).step(75).default(225).description("SDXL 两路 CLIP 内容长度。75、150、225 分别使用 1、2、3 块，每块含特殊标记共 77 个位置。"),
     }).description("Caption 全局编码"),
 
-    SHARED_SCHEMAS.CAPTION_MODE_SHARED(
+    SHARED_SCHEMAS.WITHOUT_VISIT_PLAN(SHARED_SCHEMAS.CAPTION_MODE_SHARED(
         Schema.object({
             caption_extension: Schema.string().default(".txt").description("caption 扩展名"),
             shuffle_caption: Schema.boolean().default(false).description("随机打乱 caption token；TE output cache 时必须关闭"),
@@ -37,7 +39,7 @@ Schema.intersect([
             caption_dropout_every_n_epochs: Schema.number().min(0).step(1).description("每 N epoch 丢弃 caption"),
             caption_tag_dropout_rate: Schema.number().min(0).max(1).step(0.01).description("tag dropout；TE output cache 时必须关闭"),
         }).description("Standard Caption")
-    ),
+    )),
 
     Schema.object({
         output_name: Schema.string().default("sdxl-finetune").description("输出模型名"),

@@ -3169,7 +3169,7 @@ def add_optimizer_arguments(parser: argparse.ArgumentParser):
     )
 
 
-def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: bool):
+def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: bool, *, support_visit_plan: bool = False):
     parser.add_argument(
         "--output_dir", type=str, default=None, help="directory to output trained model / 学習後のモデル出力先ディレクトリ"
     )
@@ -3280,7 +3280,7 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         "--max_token_length",
         type=int,
         default=None,
-        choices=[None, 150, 225],
+        choices=[None, 75, 150, 225] if support_visit_plan else [None, 150, 225],
         help="max token length of text encoder (default for 75, 150 or 225) / text encoderのトークンの最大長（未指定で75、150または225が指定可）",
     )
     parser.add_argument(
@@ -3314,7 +3314,9 @@ def add_training_arguments(parser: argparse.ArgumentParser, support_dreambooth: 
         help="path to checkpoint of vae to replace / VAEを入れ替える場合、VAEのcheckpointファイルまたはディレクトリ",
     )
 
-    parser.add_argument("--max_train_steps", type=int, default=1600, help="training steps / 学習ステップ数")
+    # The plan's default budget is computed after bucketing. An explicit 1600
+    # must remain distinguishable from the old implicit 1600-step budget.
+    parser.add_argument("--max_train_steps", type=int, default=None if support_visit_plan else 1600, help="training steps / 学習ステップ数")
     parser.add_argument(
         "--max_train_epochs",
         type=int,
@@ -3640,6 +3642,7 @@ def get_sanitized_config_or_none(args: argparse.Namespace):
         "pretrained_model_name_or_path",
         "vae",
         "tokenizer_cache_dir",
+        "visit_plan_config",
         "train_data_dir",
         "conditioning_data_dir",
         "reg_data_dir",
@@ -3681,6 +3684,7 @@ def verify_command_line_training_args(args: argparse.Namespace):
         "pretrained_model_name_or_path",
         "vae",
         "tokenizer_cache_dir",
+        "visit_plan_config",
         "train_data_dir",
         "conditioning_data_dir",
         "reg_data_dir",
@@ -3738,6 +3742,7 @@ def verify_training_args(
     args: argparse.Namespace,
     *,
     parameter_policy_runtime_enabled: bool = False,
+    visit_plan_runtime_enabled: bool = False,
 ):
     r"""
     Verify training arguments. Also reflect highvram option to global variable
@@ -3747,6 +3752,11 @@ def verify_training_args(
         args,
         parameter_policy_runtime_enabled=parameter_policy_runtime_enabled,
     )
+    # TOML can inject arbitrary keys even when a trainer lacks the CLI option.
+    if not visit_plan_runtime_enabled and (
+        getattr(args, "visit_plan_config", None) is not None or getattr(args, "dataset_source", None) == "visit_plan"
+    ):
+        raise ValueError("This trainer does not support visit_plan_config. Use SDXL full fine-tuning or Anima full fine-tuning.")
 
     if args.highvram:
         print("highvram is enabled / highvramが有効です")
@@ -4067,7 +4077,7 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
                 args_dict[key] = str(value)
 
         # convert to toml and output to file
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8") as f:
             toml.dump(args_dict, f)
 
         logger.info(f"Saved config file / 設定ファイルを保存しました: {config_path}")
@@ -4098,6 +4108,11 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
         # if value is dict, save all key and value into one dict
         for key, value in section_dict.items():
             ignore_nesting_dict[key] = value
+
+    if not hasattr(args, "visit_plan_config") and (
+        "visit_plan_config" in ignore_nesting_dict or ignore_nesting_dict.get("dataset_source") == "visit_plan"
+    ):
+        raise ValueError("This trainer does not support visit_plan_config. Use stable SDXL or Anima full fine-tuning.")
 
     # Direct Trainer acknowledgement is a one-invocation CLI control.  TOML
     # must never be able to seed the argparse Namespace with this field.
@@ -5153,14 +5168,24 @@ def save_sd_model_on_epoch_end_or_stepwise_common(
                 logger.info(f"removing old model: {remove_out_dir}")
                 shutil.rmtree(remove_out_dir)
 
-    if args.save_state:
+    # Visit Plan saves on all ranks after the main process writes the model.
+    if args.save_state and not getattr(args, "visit_plan_config", None):
         if on_epoch_end:
             save_and_remove_state_on_epoch_end(args, accelerator, epoch_no)
         else:
             save_and_remove_state_stepwise(args, accelerator, global_step)
 
 
-def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator, epoch_no):
+def _save_training_state(accelerator, state_dir, visit):
+    """Return whether this process should upload and prune state directories."""
+    if visit is None:
+        accelerator.save_state(state_dir)
+        return True
+    visit.save_state(accelerator, state_dir)
+    return accelerator.is_main_process
+
+
+def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator, epoch_no, *, visit=None):
     model_name = default_if_none(args.output_name, DEFAULT_EPOCH_NAME)
 
     logger.info("")
@@ -5168,7 +5193,8 @@ def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator, ep
     os.makedirs(args.output_dir, exist_ok=True)
 
     state_dir = os.path.join(args.output_dir, EPOCH_STATE_NAME.format(model_name, epoch_no))
-    accelerator.save_state(state_dir)
+    if not _save_training_state(accelerator, state_dir, visit):
+        return
     if args.save_state_to_huggingface:
         logger.info("uploading state to huggingface.")
         huggingface_util.upload(args, state_dir, "/" + EPOCH_STATE_NAME.format(model_name, epoch_no))
@@ -5182,7 +5208,7 @@ def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator, ep
             shutil.rmtree(state_dir_old)
 
 
-def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_no):
+def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_no, *, visit=None):
     model_name = default_if_none(args.output_name, DEFAULT_STEP_NAME)
 
     logger.info("")
@@ -5190,7 +5216,8 @@ def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_n
     os.makedirs(args.output_dir, exist_ok=True)
 
     state_dir = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, step_no))
-    accelerator.save_state(state_dir)
+    if not _save_training_state(accelerator, state_dir, visit):
+        return
     if args.save_state_to_huggingface:
         logger.info("uploading state to huggingface.")
         huggingface_util.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
@@ -5208,7 +5235,7 @@ def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator, step_n
                 shutil.rmtree(state_dir_old)
 
 
-def save_state_on_train_end(args: argparse.Namespace, accelerator):
+def save_state_on_train_end(args: argparse.Namespace, accelerator, *, visit=None):
     model_name = default_if_none(args.output_name, DEFAULT_LAST_OUTPUT_NAME)
 
     logger.info("")
@@ -5216,7 +5243,8 @@ def save_state_on_train_end(args: argparse.Namespace, accelerator):
     os.makedirs(args.output_dir, exist_ok=True)
 
     state_dir = os.path.join(args.output_dir, LAST_STATE_NAME.format(model_name))
-    accelerator.save_state(state_dir)
+    if not _save_training_state(accelerator, state_dir, visit):
+        return
 
     if args.save_state_to_huggingface:
         logger.info("uploading last state to huggingface.")

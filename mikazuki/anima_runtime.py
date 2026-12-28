@@ -23,18 +23,26 @@ from tools import apply_anima_multi_caption_patch as multi_patch
 from tools import apply_anima_parameter_policy_metadata_patch as metadata_patch
 from tools import apply_anima_parameter_policy_runtime_patch as parameter_policy_runtime_patch
 from tools import apply_anima_qwen3_sd_scripts_patch as qwen_patch
+from tools import apply_anima_visit_plan_patch as visit_patch
 
 
 _CACHE_ROOT = Path("config") / "autosave" / "trainer-cache"
 _RUNTIME_REVISION = "anima-runtime-features-v3"
 _FEATURE_QWEN = "qwen3_joint"
 _FEATURE_MULTI = "multi_caption"
+_FEATURE_VISIT = "visit_plan"
 _FEATURE_PARAMETER_POLICY_METADATA = "parameter_policy_metadata"
 _FEATURE_PARAMETER_POLICY_RUNTIME = "parameter_policy_runtime"
 
 
 def requested_runtime_features(prepared) -> tuple[str, ...]:
     features: list[str] = []
+    if prepared.train_type in {"anima-lora", "anima-finetune"} and prepared.config.get("visit_plan_config"):
+        if prepared.train_type != "anima-finetune":
+            raise ValueError("visit_plan_config requires Anima full finetuning, not LoRA.")
+        if prepared.config.get("multi_caption_config"):
+            raise ValueError("Remove multi_caption_config when using visit_plan_config.")
+        features.append(_FEATURE_VISIT)
     if prepared.train_type == "anima-finetune" and bool(
         prepared.config.get("train_qwen3_text_encoder")
     ):
@@ -60,6 +68,10 @@ def _cache_key(features: tuple[str, ...]) -> str:
     digest.update(_RUNTIME_REVISION.encode("ascii"))
     digest.update("\0".join(features).encode("ascii"))
     digest.update(Path(__file__).read_bytes())
+    if _FEATURE_VISIT in features:
+        digest.update(Path(visit_patch.__file__).read_bytes())
+        for name in ("visit_plan.py", "visit_plan_runtime.py"):
+            digest.update(Path(__file__).with_name(name).read_bytes())
     if _FEATURE_QWEN in features:
         digest.update(Path(qwen_patch.__file__).read_bytes())
         # The block-swap extension lives in the compatibility runtime module.
@@ -172,6 +184,8 @@ def _is_valid_materialized_tree(target: Path, features: tuple[str, ...]) -> bool
             return False
     if _FEATURE_MULTI in features and not _has_multi_capability(target):
         return False
+    if _FEATURE_VISIT in features and not visit_patch.has_capability(target):
+        return False
     if (
         _FEATURE_PARAMETER_POLICY_METADATA in features
         and not _has_parameter_policy_metadata_capability(target)
@@ -201,11 +215,14 @@ def materialize_anima_runtime_tree(
     unknown = set(features) - {
         _FEATURE_QWEN,
         _FEATURE_MULTI,
+        _FEATURE_VISIT,
         _FEATURE_PARAMETER_POLICY_METADATA,
         _FEATURE_PARAMETER_POLICY_RUNTIME,
     }
     if unknown:
         raise RuntimeError(f"Unknown Anima runtime features: {sorted(unknown)}")
+    if _FEATURE_VISIT in features and _FEATURE_MULTI in features:
+        raise ValueError("visit_plan and multi_caption are mutually exclusive.")
     if not features:
         return Path(source_dir).resolve()
 
@@ -257,8 +274,8 @@ def materialize_anima_runtime_tree(
 
         # Fixed order is part of the contract. Qwen owns its model/save blocks;
         # Multi-Caption owns Dataset/arg/dataset-construction blocks; metadata
-        # annotates LoRA targets; Parameter Policy runtime is applied last so it
-        # sees the final staged trainer shape and owns optimizer/runtime seams.
+        # annotates LoRA targets; Parameter Policy owns optimizer/runtime seams.
+        # Visit Plan changes the final full trainer's data and checkpoint paths.
         if _FEATURE_QWEN in features:
             patched = qwen_patch.patch_files(temp)
             for path, source_text in list(patched.items()):
@@ -275,6 +292,9 @@ def materialize_anima_runtime_tree(
         if _FEATURE_PARAMETER_POLICY_RUNTIME in features:
             _apply_patch_map(parameter_policy_runtime_patch.patch_files(temp))
 
+        if _FEATURE_VISIT in features:
+            _apply_patch_map(visit_patch.patch_files(temp))
+
         (temp / ".mikazuki-anima-runtime").write_text(
             _marker_payload(features),
             encoding="utf-8",
@@ -290,7 +310,14 @@ def materialize_anima_runtime_tree(
                 shutil.rmtree(temp, ignore_errors=True)
                 return target
             shutil.rmtree(target)
-        os.replace(temp, target)
+        try:
+            os.replace(temp, target)
+        except OSError:
+            # Multiple Accelerate workers may stage the same CLI launch. Only
+            # accept a competing publication if its full feature set is ready.
+            if not _is_valid_materialized_tree(target, features):
+                raise
+            shutil.rmtree(temp, ignore_errors=True)
     except Exception:
         shutil.rmtree(temp, ignore_errors=True)
         raise
