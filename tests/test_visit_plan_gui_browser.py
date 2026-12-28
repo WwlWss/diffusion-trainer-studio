@@ -69,12 +69,22 @@ class VisitPlanBrowser(unittest.IsolatedAsyncioTestCase):
             await field(key).click()
             await page.locator("li.el-select-dropdown__item:visible").filter(has_text=value).first.click()
 
+        async def set_disk(enabled):
+            if model == "anima":
+                await choose("anima_latent_cache_mode", "disk" if enabled else "memory")
+            else:
+                toggle = field("cache_latents_to_disk")
+                if await toggle.is_checked() != enabled:
+                    await toggle.locator("..").click()
+
         async with page.expect_response("**/training/preview"):
             await page.goto(f"{base}/finetune/{model}.html")
         if model == "anima":
             await choose("anima_model_variant", "2.9b")
         await field("train_data_dir").fill("historical")
         await choose("caption_mode", "multi")
+        cache = field("visit_latent_cache_dir")
+        await expect(cache).to_have_count(0)
         await choose("dataset_source", "visit_plan")
         await expect(field("train_data_dir")).to_have_count(0)
         await expect(field("caption_mode")).to_have_count(0)
@@ -85,11 +95,28 @@ class VisitPlanBrowser(unittest.IsolatedAsyncioTestCase):
             await expect(body).to_contain_text("anima_text_encoder_cache_mode 请设为 off")
             await choose("anima_text_encoder_cache_mode", "off")
         await expect(body).to_contain_text("计划指纹 未检查")
+        await expect(cache).to_be_visible()
+        await expect(cache).to_have_value("")
+        cache_path = r"D:\缓存 目录\图像"
+        normalized = cache_path.replace("\\", "/")
+        await cache.fill(cache_path)
+        await cache.press("Tab")
+        await expect(body).to_contain_text(f"缓存目录 {normalized}")
+        async with page.expect_response("**/training/preview") as memory:
+            await set_disk(False)
+        await expect(cache).to_have_count(0)
+        memory_report = (await (await memory.value).json())["data"]
+        self.assertEqual(memory_report["visit_plan"]["latent_cache"], "memory")
+        self.assertNotIn("visit_latent_cache_dir", memory_report["effective_config"])
+        await set_disk(True)
+        await expect(cache).to_have_value(cache_path)
+        await expect(body).to_contain_text(f"缓存目录 {normalized}")
         button = page.get_by_role("button", name="预检 Visit Plan（不启动训练）")
         async with page.expect_response("**/training/visit-plan/preflight") as checked:
             await button.click()
         await expect(body).to_contain_text("有效展示 5 / 5")
         expected = (await (await checked.value).json())["data"]["effective_config"]
+        self.assertEqual(expected["visit_latent_cache_dir"], normalized)
         self.assertNotIn("multi_caption_config", expected)
         async with page.expect_download() as download:
             await page.get_by_role("button", name="下载配置文件").click()
@@ -101,6 +128,8 @@ class VisitPlanBrowser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(standard["train_data_dir"], "historical")
         self.assertIn("multi_caption_config", standard)
         self.assertNotIn("visit_plan_config", standard)
+        self.assertNotIn("visit_latent_cache_dir", standard)
+        await expect(cache).to_have_count(0)
         await expect(button).to_have_count(0)
         await expect(body).not_to_contain_text("有效展示 5 / 5")
         async with page.expect_file_chooser() as chooser:
@@ -109,6 +138,7 @@ class VisitPlanBrowser(unittest.IsolatedAsyncioTestCase):
             await (await chooser.value).set_files(saved)
         self.assertEqual((await (await imported.value).json())["data"]["effective_config"], expected)
         await expect(field("visit_plan_config")).to_have_value(manifest)
+        await expect(cache).to_have_value(normalized)
         await expect(body).to_contain_text("计划指纹 未检查")
 
         if model == "anima":

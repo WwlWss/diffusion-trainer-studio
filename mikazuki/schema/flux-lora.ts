@@ -672,6 +672,7 @@ Schema.intersect([
                 anima_latent_cache_mode: Schema.union(["off", "memory", "disk"]).default("disk").description("VAE latent 缓存。Disk 是大多数全参训练的推荐默认；Memory 更快但吃 RAM；Off 允许像素级随机增强但每步都要跑 VAE。"),
                 anima_text_encoder_cache_mode: Schema.union(["off", "memory", "disk"]).default("disk").description("Qwen3 输出缓存。Visit Plan 或训练 Qwen3 时必须选 Off。原有 Disk 预设与 Visit Plan 冲突。"),
             }).description("Anima 全参微调精度与缓存"),
+            SHARED_SCHEMAS.VISIT_LATENT_CACHE("anima_latent_cache_mode", "off", "memory"),
             Schema.intersect([
                 Schema.object({
                     persistent_data_loader_workers: Schema.boolean().default(true).description("跨 epoch 保留 DataLoader worker；通常开启可减少停顿，RAM 紧张或 worker 不稳定时关闭。"),

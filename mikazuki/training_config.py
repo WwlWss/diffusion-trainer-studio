@@ -16,7 +16,7 @@ from mikazuki.anima_effective_config import prepare_anima_config, validate_post_
 from mikazuki.full_trainer_contract import normalize_validate_flux_full, normalize_validate_sdxl_full
 from mikazuki.sd3_resume_ui import normalize_sd3_training_duration, validate_sd3_resume_gpu_selection
 from mikazuki.training_gui_args import normalize_numeric_fields
-from mikazuki.training_data_contract import normalize_visit_plan_budget, validate_visit_plan_config
+from mikazuki.training_data_contract import normalize_visit_plan_options, validate_visit_plan_config
 from mikazuki.training_gui_semantics import (
     apply_raw_gui_semantics,
     apply_ui_custom_overrides,
@@ -226,7 +226,7 @@ def prepare_training_config(
     if selected_plan or "visit_plan_config" in config:
         normalize_dataset_source(config)
     overrides = config.get("__ui_custom_overrides")
-    normalize_visit_plan_budget(config, overrides)
+    normalize_visit_plan_options(config, requested, overrides)
     validate_visit_plan_config(config, requested, overrides)
     if "visit_plan_config" in config:
         if requested == "anima-finetune":

@@ -20,7 +20,6 @@ from mikazuki.anima_runtime import (
     requested_runtime_features,
 )
 from tools.anima_visit_plan import runtime_features
-from tools import apply_anima_visit_plan_patch as visit_patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,10 +45,12 @@ class AnimaVisitPlanStagingTests(unittest.TestCase):
     def test_cache_tracks_visit_code_only_when_enabled(self):
         regular_key = _cache_key(("qwen3_joint",))
         plan_key = _cache_key(("qwen3_joint", "visit_plan"))
-        with tempfile.TemporaryDirectory() as tmp:
-            changed = Path(tmp) / "patch.py"
-            changed.write_text("# Simulated Visit Plan patch revision.\n", encoding="utf-8")
-            with patch.object(visit_patch, "__file__", str(changed)):
+        read_bytes = Path.read_bytes
+        for name in ("apply_anima_visit_plan_patch.py", "visit_plan_index.py", "visit_latent_cache.py"):
+            def revised(path):
+                return read_bytes(path) + (b"# simulated change" if path.name == name else b"")
+
+            with self.subTest(name=name), patch.object(Path, "read_bytes", revised):
                 self.assertNotEqual(plan_key, _cache_key(("qwen3_joint", "visit_plan")))
                 self.assertEqual(regular_key, _cache_key(("qwen3_joint",)))
 
@@ -79,6 +80,7 @@ class AnimaVisitPlanStagingTests(unittest.TestCase):
                     self.assertTrue(_is_valid_materialized_tree(tree, features))
                     trainer = (tree / "anima_train.py").read_text(encoding="utf-8")
                     self.assertIn("--visit_plan_config", trainer)
+                    self.assertIn("--visit_latent_cache_dir", trainer)
                     self.assertIn("visit.commit(batch, accelerator)", trainer)
                     self.assertLess(trainer.index("visit.verify_ranks(accelerator)"),
                                     trainer.index("train_dataset_group.new_cache_latents("))
@@ -99,6 +101,10 @@ class AnimaVisitPlanStagingTests(unittest.TestCase):
                     if "qwen3_joint" in features:
                         self.assertIn("with torch.set_grad_enabled(train_qwen3):", trainer)
                         self.assertIn("register_save_state_pre_hook(save_qwen3_mode_hook)", trainer)
+                    (tree / "anima_train.py").write_text(
+                        trainer.replace("--visit_latent_cache_dir", "--obsolete"), encoding="utf-8"
+                    )
+                    self.assertFalse(_is_valid_materialized_tree(tree, features))
         self.assertEqual(source.read_bytes(), before)
 
     @unittest.skipUnless(
@@ -207,6 +213,9 @@ def _check_loop(root, joint):
         argv = ["--config_file", str(config), "--output_dir", str(root / "out"), "--resolution", "64",
                 "--max_data_loader_n_workers", "2", "--persistent_data_loader_workers"]
     assert parser.parse_args(argv).max_train_steps is None
+    assert parser.parse_args(argv).visit_latent_cache_dir is None
+    with unittest.TestCase().assertRaisesRegex(ValueError, "cache_latents_to_disk"):
+        trainer.train(parser.parse_args(["--visit_plan_config", "missing.json", "--visit_latent_cache_dir", "cache"]))
     assert parser.parse_args(argv + ["--max_train_steps", "1600"]).max_train_steps == 1600
     for key in ("cache_text_encoder_outputs", "cache_text_encoder_outputs_to_disk", "shuffle_caption"):
         with unittest.TestCase().assertRaisesRegex(ValueError, key):
@@ -232,7 +241,8 @@ def _check_loop(root, joint):
     class VAE(TinyModel):
         def encode_pixels_to_latents(self, images):
             cached.extend(images.shape[-2:] for _ in images)
-            return torch.nn.functional.avg_pool2d(images, 8)
+            pooled = torch.nn.functional.avg_pool2d(images, 8)
+            return pooled.repeat(1, 6, 1, 1)[:, :16] * self.weight
 
     class Qwen(TinyModel):
         def forward(self, input_ids, attention_mask):
@@ -272,7 +282,7 @@ def _check_loop(root, joint):
                                              side_effect=AssertionError("unexpected legacy caption processing")))
             stack.enter_context(patch.object(sys, "argv", [trainer.__file__, *argv, *extra_args]))
             args = trainer.args_util.read_config_from_file(parser.parse_args(), parser)
-            assert args.max_train_steps is None
+            assert args.max_train_steps == (1 if "--max_train_steps" in extra_args else None)
             trainer.train(args)
             return args
 
@@ -292,13 +302,27 @@ def _check_loop(root, joint):
             assert torch.equal(pair[0], expected.input_ids)
             assert torch.equal(pair[1], expected.attention_mask)
     if not joint:
-        disk = root / "disk"
-        run(["--cache_latents_to_disk", "--output_dir", str(disk), "--max_data_loader_n_workers", "0"])
-        assert len(cached) == 7  # five uncached reads, then two unique VAE encodes
-        assert batches[:5] == batches[5:]
-        for first, second in zip(seen[:5], seen[5:]):
-            assert all(torch.equal(x, y) for x, y in zip(first, second))
-        assert not list((root / "images").glob("*_anima.npz"))
+        reference_batches, reference_tokens = list(batches), list(seen)
+        shared = root / "shared-cache"
+        disk = ["--cache_latents_to_disk", "--visit_latent_cache_dir", str(shared),
+                "--max_data_loader_n_workers", "0", "--log_config"]
+        # Warm only one step, then reuse it across independent full runs.
+        for name, expected_encodes in (("partial", 1), ("full", 1), ("reuse", 0)):
+            cached.clear()
+            batches.clear()
+            seen.clear()
+            override = ["--max_train_steps", "1"] if name == "partial" else []
+            args = run([*disk, "--output_dir", str(root / name), *override])
+            assert "visit_latent_cache_dir" not in trainer.args_util.get_sanitized_config_or_none(args)
+            assert len(cached) == expected_encodes, (name, cached)
+            if name == "partial":
+                assert batches == reference_batches[:1]
+                continue
+            assert batches == reference_batches
+            for first, second in zip(reference_tokens, seen, strict=True):
+                assert all(torch.equal(x, y) for x, y in zip(first, second, strict=True))
+        assert len(list(shared.rglob("*.npz"))) == 2
+        assert list((root / "images").glob("*.npz")) == [root / "images/same_anima_te.npz"]
         return
     first = root / "out/tiny-step00000001-state"
     assert (first / "anima_qwen3_training.json").is_file()

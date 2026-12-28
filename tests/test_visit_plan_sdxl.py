@@ -53,6 +53,8 @@ class StableVisitPlanTests(unittest.TestCase):
         parser.add_argument("--config_file")
         parser.add_argument("--output_config", action="store_true")
         parser.add_argument("--visit_plan_config")
+        parser.add_argument("--visit_latent_cache_dir")
+        parser.add_argument("--cache_latents_to_disk", action="store_true")
         parser.add_argument("--max_train_steps", type=int)
         with tempfile.TemporaryDirectory() as temp:
             for backend, path in (
@@ -63,14 +65,18 @@ class StableVisitPlanTests(unittest.TestCase):
                     read = native_config_reader(path, stage_anima=backend == "anima")
                     config = str(Path(temp) / (backend + ".toml"))
                     manifest = "数据 目录/plan.json"
+                    cache = "共享 缓存/latents"
                     args = parser.parse_args(["--output_config", "--config_file", config,
-                                              "--visit_plan_config", manifest, "--max_train_steps", "1600"])
+                                              "--visit_plan_config", manifest, "--max_train_steps", "1600",
+                                              "--cache_latents_to_disk", "--visit_latent_cache_dir", cache])
                     with self.assertRaises(SystemExit) as exported:
                         read(args, parser)
                     self.assertEqual(exported.exception.code, 0)
                     with patch.object(sys, "argv", ["train", "--config_file", config]):
                         loaded = read(parser.parse_args(), parser)
                     self.assertEqual(loaded.visit_plan_config, manifest)
+                    self.assertEqual(loaded.visit_latent_cache_dir, cache)
+                    self.assertTrue(loaded.cache_latents_to_disk)
                     self.assertEqual(loaded.max_train_steps, 1600)
 
     @unittest.skipUnless(importlib.util.find_spec("toml"), "TOML is not installed.")
@@ -80,12 +86,17 @@ class StableVisitPlanTests(unittest.TestCase):
         parser.add_argument("--output_config", action="store_true")
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "train.toml"
-            for backend in ("dev", "stable"):
-                read = native_config_reader(ROOT / "scripts" / backend / "library" / "train_util.py")
+            for backend, source in (
+                ("dev", "scripts/dev/library/train_util.py"),
+                ("stable", "scripts/stable/library/train_util.py"),
+                ("anima", "sd-scripts/library/args.py"),
+            ):
+                read = native_config_reader(ROOT / source, stage_anima=backend == "anima")
                 with self.subTest(backend=backend), patch.object(sys, "argv", ["train", "--config_file", str(path)]):
                     path.write_text('[dataset]\ntrain_data_dir = "images"\n', encoding="utf-8")
                     self.assertEqual(read(parser.parse_args(), parser).train_data_dir, "images")
-                    for field in ('visit_plan_config = "plan.json"', 'dataset_source = "visit_plan"'):
+                    for field in ('visit_plan_config = "plan.json"', 'dataset_source = "visit_plan"',
+                                  'visit_latent_cache_dir = "cache"'):
                         path.write_text("[dataset]\n" + field + "\n", encoding="utf-8")
                         with self.assertRaisesRegex(ValueError, "visit_plan_config"):
                             read(parser.parse_args(), parser)
@@ -181,6 +192,7 @@ def check_stable():
     import sdxl_train as trainer
     from library.multi_caption import MultiCaptionResolver
     import torch
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
     from transformers import CLIPTextConfig, CLIPTextModel, CLIPTextModelWithProjection, CLIPTokenizer
 
     torch.set_num_threads(1)
@@ -190,6 +202,7 @@ def check_stable():
 
     parser = trainer.setup_parser()
     args = parser.parse_args(["--visit_plan_config", "plan.json"])
+    assert args.visit_latent_cache_dir is None
     assert args.max_train_steps is None
     assert args.max_token_length is None
     assert parser.parse_args(["--visit_plan_config", "plan.json", "--max_train_steps", "1600"]).max_train_steps == 1600
@@ -206,13 +219,30 @@ def check_stable():
     class Autoencoder(torch.nn.Module):
         device, dtype = torch.device("cpu"), torch.float32
 
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.ones(1))
+
         def set_use_memory_efficient_attention_xformers(self, enabled):
             assert not enabled
 
         def encode(self, images):
             encoded.extend(images.shape[-2:] for _ in images)
             latent = torch.nn.functional.avg_pool2d(images, 8)
-            return SimpleNamespace(latent_dist=SimpleNamespace(sample=lambda: latent))
+            latent = torch.cat((latent, torch.zeros_like(latent[:, :1])), dim=1) * self.scale
+            posterior = DiagonalGaussianDistribution(torch.cat((latent, torch.full_like(latent, -12)), dim=1))
+
+            def sample(generator=None):
+                if generator is None:
+                    return posterior.sample()
+                assert len(generator) == len(images)
+                sample_seeds.extend(g.initial_seed() for g in generator)
+                state = torch.get_rng_state()
+                value = posterior.sample(generator=generator)
+                assert torch.equal(state, torch.get_rng_state())
+                return value
+
+            return SimpleNamespace(latent_dist=SimpleNamespace(sample=sample))
 
     class Denoiser(torch.nn.Module):
         def __init__(self):
@@ -236,6 +266,15 @@ def check_stable():
             "--gradient_accumulation_steps", "2", "--pretrained_model_name_or_path", "synthetic",
         ]
         with patch.object(sdxl, "load_tokenizers", side_effect=AssertionError("late validation")):
+            cache_only = ["--visit_latent_cache_dir", str(root / "cache")]
+            with case.assertRaisesRegex(ValueError, "visit_plan_config"):
+                trainer.train(parser.parse_args([*cache_only, "--cache_latents_to_disk"]))
+            with case.assertRaisesRegex(ValueError, "cache_latents_to_disk"):
+                trainer.train(parser.parse_args(common + cache_only))
+            with patch.object(sys, "argv", [trainer.__file__, *cache_only, "--cache_latents_to_disk",
+                                           "--output_config", "--config_file", str(root / "bad.toml")]):
+                with case.assertRaisesRegex(ValueError, "visit_plan_config"):
+                    runpy.run_path(trainer.__file__, run_name="__main__")
             with patch.object(sys, "argv", [trainer.__file__, *common, "--output_config"]):
                 with case.assertRaises(SystemExit) as missing_output:
                     runpy.run_path(trainer.__file__, run_name="__main__")
@@ -290,12 +329,13 @@ def check_stable():
                 bos_token_id=vocab_size - 2, eos_token_id=vocab_size - 1,
             ))
 
-        def run(extra):
+        def run(extra, *, expected_encodes=3):
             nonlocal te1, te2
             te1, te2 = model(CLIPTextModel, 12), model(CLIPTextModelWithProjection, 2)
             boundaries.clear()
             forwarded.clear()
             encoded.clear()
+            sample_seeds.clear()
             for texts in actual_text.values():
                 texts.clear()
             args = parser.parse_args(common + extra)
@@ -321,7 +361,8 @@ def check_stable():
             assert sum(forwarded) == len(presented)
             assert any(gradients) == (bool(presented) and args.train_text_encoder)
             if args.cache_latents and not args.resume:
-                assert len(encoded) == 3  # 7 visits share 3 image assets.
+                assert len(encoded) == expected_encodes, (encoded, expected_encodes)
+            assert len(sample_seeds) == (len(encoded) if args.cache_latents_to_disk else 0)
             if args.max_data_loader_n_workers == 0:
                 for texts in actual_text.values():
                     assert texts == [records[identity]["caption"] for identity in presented]
@@ -331,13 +372,18 @@ def check_stable():
         tokenizers = sdxl.load_tokenizers(parser.parse_args(common))
         actual_text = {tok.pad_token_id: [] for tok in tokenizers}
         assert len(actual_text) == 2
-        boundaries, forwarded, encoded = [], [], []
+        boundaries, forwarded, encoded, sample_seeds = [], [], [], []
         for length in (75, 150, 225):
             options = ["--output_dir", str(root / str(length))]
             if length != 75:
                 options.extend(["--max_token_length", str(length), "--train_text_encoder", "--cache_latents"])
             if length == 150:
-                options.append("--cache_latents_to_disk")
+                shared = root / "shared-cache"
+                options.extend(["--cache_latents_to_disk", "--visit_latent_cache_dir", str(shared), "--log_config"])
+                assert "visit_latent_cache_dir" not in util.get_sanitized_config_or_none(parser.parse_args(common + options))
+                partial, _ = run([*options, "--max_train_steps", "1", "--gradient_accumulation_steps", "1",
+                                  "--output_dir", str(root / "partial")], expected_encodes=1)
+                warm_seeds = list(sample_seeds)
             if length == 225:
                 from mikazuki.model_component_profiles import get_model_component_profile
 
@@ -350,9 +396,19 @@ def check_stable():
                 }), encoding="utf-8")
                 options.extend(["--save_state", "--save_every_n_steps", "1", "--save_every_n_epochs", "1",
                                 "--parameter_policy_config", str(policy)])
-            complete, steps = run(options)
+            # Seven visits share three assets. The disk run reuses the first step's image.
+            complete, steps = run(options, expected_encodes=2 if length == 150 else 3)
             assert Counter(i for batch in complete for i in batch) == Counter(records.keys())
             assert len(complete) == 5 and steps == 3
+            if length == 150:
+                assert partial == complete[:1]
+                paths = list(shared.rglob("*.npz"))
+                assert len(paths) == 3
+                assert set(warm_seeds + sample_seeds) == {int(p.stem[:16], 16) & ((1 << 63) - 1) for p in paths}
+                repeat = run([*options, "--output_dir", str(root / "repeat")], expected_encodes=0)
+                assert repeat == (complete, steps)
+                for directory in (root / "main", root / "other"):
+                    assert all(path.name.endswith("_te_outputs.npz") for path in directory.glob("*.npz"))
             runtime = VisitRuntime(parser.parse_args(common + options), "sdxl-finetune", dataset_module=util, tokenizer=tokenizers)
             for index in reversed(range(len(complete))):
                 batch = runtime.dataset[index]

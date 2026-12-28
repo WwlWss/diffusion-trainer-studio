@@ -28,6 +28,7 @@ class _Base:
 class _Image:
     def __init__(self, key, repeats, caption, reg, path):
         self.caption = caption
+        self.absolute_path = path
 
 
 class _Module:
@@ -61,18 +62,49 @@ def _rank(rank, folder, launch):
             if launch == "continuous" and accum == 1:
                 # Exactly one rank warms each image. All ranks must see all
                 # resulting latent files before handing the loader to workers.
-                visit.dataset.output = root
+                import numpy as np
+                visit.dataset.cache_dir = root / "shared"
+                vae = torch.nn.Linear(1, 1, bias=False)
+                vae.weight.data.fill_(1)
 
                 def write_cache(items):
                     for info in items:
-                        with Path(info.latents_npz).open("xb") as fp:
-                            fp.write(bytes([rank]))
+                        w, h = info.bucket_reso
+                        suffix = f"_{h//8}x{w//8}"
+                        ratio = info.image_size[0] / info.image_size[1]
+                        rw, rh = (h * ratio, h) if w / h > ratio else (w, w / ratio)
+                        l, t = (w-rw)//2, (h-rh)//2
+                        np.savez(info.latents_npz, **{
+                            "latents"+suffix: np.full((16, h//8, w//8), rank, dtype=np.float32),
+                            "original_size"+suffix: info.image_size,
+                            "crop_ltrb"+suffix: [l, t, l+rw, t+rh],
+                        })
 
-                visit.dataset._cache(True, rank == 0, 1, write_cache)
-                dist.barrier()
-                files = list(visit.dataset.disk.glob("*.npz"))
-                if len(files) != 3 or {p.read_bytes() for p in files} != {b"\0", b"\1"}:
+                def interrupted(items):
+                    if rank:
+                        raise OSError("simulated VAE failure")
+                    write_cache(items)
+
+                try:
+                    visit.dataset._cache(True, 1, interrupted, vae)
+                except ValueError as exc:
+                    if "simulated VAE failure" not in str(exc):
+                        raise
+                else:
+                    raise AssertionError("peer did not observe the failure")
+                visit.dataset._cache(True, 1, write_cache, vae)
+                if visit.dataset.cache_stats != dict(assets=3, hits=2, encoded=1, invalid=0):
+                    raise AssertionError(visit.dataset.cache_stats)
+                files = list(visit.dataset.disk.rglob("*.npz"))
+                owners = set()
+                for file in files:
+                    with np.load(file, allow_pickle=False) as data:
+                        owners.add(int(data[next(k for k in data if k.startswith("latents_"))].flat[0]))
+                if len(files) != 3 or owners != {0, 1}:
                     raise AssertionError("cache was not correctly shared across ranks")
+                visit.dataset._cache(True, 1, write_cache, vae)
+                if visit.dataset.cache_stats["hits"] != 3:
+                    raise AssertionError("DDP repeated warm-up did not reuse all assets")
             model = torch.nn.Linear(1, 1, bias=False)
             model.weight.data.fill_(1.0)
             opt = torch.optim.SGD(model.parameters(), lr=0.01)

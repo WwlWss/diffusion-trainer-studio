@@ -20,7 +20,7 @@ from mikazuki.app import training_api as api
 from mikazuki.app.models import APIResponseSuccess
 from mikazuki.frontend_training_patch import patch_training_layout_js
 from mikazuki.training_pages import VIRTUAL_TRAINING_PAGES
-from tests.test_visit_plan_gui import PAGES, PLAN
+from tests.test_visit_plan_gui import PAGES, PLAN, WINDOWS_CACHE, disk_mode
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,11 +90,51 @@ class VisitPlanEndpoints(unittest.TestCase):
 
     def test_unrelated_pages_reject_direct_and_nested_plan_injection(self):
         for page in ("lora-master", "sdxl-lora", "flux-finetune", "anima-lora", "sd3-lora"):
-            for raw in (PLAN, {"ui_custom_params": '[training]\nvisit_plan_config = "unmounted.json"'}):
+            for raw in (
+                PLAN, {"ui_custom_params": '[training]\nvisit_plan_config = "unmounted.json"'},
+                {"visit_latent_cache_dir": WINDOWS_CACHE, "cache_latents_to_disk": True},
+                {**PLAN, "visit_latent_cache_dir": WINDOWS_CACHE, "cache_latents_to_disk": True},
+                {"ui_custom_params": '[training]\nvisit_latent_cache_dir = "cache"'},
+            ):
                 with self.subTest(page=page, config=raw):
                     result = request(api.preview_training_config, page, raw)
                     self.assertEqual(result.status, "fail")
                     self.assertIn("Visit Plan", result.message)
+
+    def test_disk_cache_preview_preflight_and_export_leave_cache_uncreated(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            plan = write_plan(root / "合成 计划")
+            output = root / "模型 输出"
+            for page in PAGES:
+                for cache in (None, root / "公用 缓存"):
+                    with self.subTest(page=page, cache=cache):
+                        raw = form_values(page, visit_plan_config=plan, output_dir=str(output),
+                                          max_train_steps=1, **disk_mode(page))
+                        if cache:
+                            raw["visit_latent_cache_dir"] = str(cache)
+                        expected = (cache or output / ".visit-latents").as_posix()
+                        for handler in (api.preview_training_config, api.preflight_visit_plan, api.export_training_config):
+                            data = self.success(handler, page, raw)
+                            report = data["visit_plan"]
+                            self.assertEqual(report["text_encoder_cache"], "off")
+                            self.assertEqual(report["latent_cache"], "disk")
+                            self.assertEqual(report["latent_cache_scope"], "remaining_windows")
+                            self.assertEqual(report["visit_latent_cache_dir"], expected)
+                            self.assertIn(f"缓存目录 {expected}", report["summary"])
+                            self.assertIn("剩余训练步", report["summary"])
+                            self.assertIn("兼容性", report["summary"])
+                            self.assertFalse(Path(expected).exists())
+                            effective = toml.loads(data["toml"])
+                            self.assertEqual(effective, data["effective_config"])
+                            if cache:
+                                self.assertEqual(effective["visit_latent_cache_dir"], expected)
+                            else:
+                                self.assertNotIn("visit_latent_cache_dir", effective)
+                        for saved in (effective, json.loads(data["bundle"])):
+                            gui = self.success(api.rehydrate_training_config, page, saved)["gui_state"]
+                            restored = self.success(api.preview_training_config, page, gui)
+                            self.assertEqual(restored["effective_config"], effective)
 
     def test_preview_export_rehydrate_and_launch_use_the_same_toml(self):
         with TemporaryDirectory() as temp:
@@ -111,6 +151,9 @@ class VisitPlanEndpoints(unittest.TestCase):
                         self.assertIsNone(report["fingerprint"])
                         self.assertIn("未检查", report["summary"])
                         self.assertEqual(report["latent_cache"], "memory")
+                        self.assertEqual(report["latent_cache_scope"], "remaining_windows")
+                        self.assertIsNone(report["visit_latent_cache_dir"])
+                        self.assertNotIn("缓存目录", report["summary"])
                         exported = self.success(api.export_training_config, page, raw)
                         self.assertIn("1 epoch", exported["toml"])
                         self.assertEqual(exported["toml"], preview["toml"])

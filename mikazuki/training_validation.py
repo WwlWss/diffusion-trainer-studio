@@ -30,7 +30,7 @@ def validate_prepared_config(
     from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES, training_inputs, worker_python
 
     config = prepared.config
-    if "visit_plan_config" in config:
+    if "visit_plan_config" in config or "visit_latent_cache_dir" in config:
         validate_visit_plan_config(config, prepared.train_type)
     if prepared.train_type in DIFFSYNTH_TYPES:
         if check_paths:

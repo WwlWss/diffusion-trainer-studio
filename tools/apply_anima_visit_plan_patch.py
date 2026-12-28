@@ -105,6 +105,10 @@ def patch_anima_train(text: str) -> str:
         "    parser = argparse.ArgumentParser()\n",
         '''    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--visit_plan_config", help="DTS Visit Plan manifest (plan.json)")
+    parser.add_argument(
+        "--visit_latent_cache_dir",
+        help="Shared Visit Plan latent cache directory. Requires --visit_plan_config and --cache_latents_to_disk.",
+    )
     parser.add_argument("--anima_text_encoder_cache_mode", choices=("off",), default="off")
 ''',
         "Anima Visit Plan parser",
@@ -313,14 +317,15 @@ def patch_args(text: str) -> str:
     )
     anchor = "    config_args = argparse.Namespace(**ignore_nesting_dict)\n"
     text = replace_once(text, anchor, '''    if not hasattr(args, "visit_plan_config") and (
-        "visit_plan_config" in ignore_nesting_dict or ignore_nesting_dict.get("dataset_source") == "visit_plan"
+        "visit_plan_config" in ignore_nesting_dict or "visit_latent_cache_dir" in ignore_nesting_dict
+        or ignore_nesting_dict.get("dataset_source") == "visit_plan"
     ):
         raise ValueError("visit_plan_config requires the Anima full Visit Plan trainer.")
 ''' + anchor, "Anima Visit Plan unsupported TOML guard")
     anchor = '        "train_data_dir",\n'
     if text.count(anchor) != 2:
         raise RuntimeError("Anima Visit Plan: expected both logging path filters")
-    return text.replace(anchor, anchor + '        "visit_plan_config",\n')
+    return text.replace(anchor, anchor + '        "visit_plan_config",\n        "visit_latent_cache_dir",\n')
 
 
 def patch_files(root: Path) -> dict[Path, str]:
@@ -335,13 +340,13 @@ def patch_files(root: Path) -> dict[Path, str]:
 def has_capability(root: Path) -> bool:
     required = {
         "anima_train.py": (
-            "--visit_plan_config", "validate_visit_args(args)", "visit = build_visit_runtime(args)",
+            "--visit_plan_config", "--visit_latent_cache_dir", "validate_visit_args(args)", "visit = build_visit_runtime(args)",
             "build_visit_tokenizer(args, qwen3_tokenizer)",
             "visit.verify_ranks(accelerator)", "visit.dataloader(accelerator)", "visit.accumulate(", "visit.loss(loss, batch)",
             "global_step = visit.commit(batch, accelerator)", "save_state_on_train_end(args, accelerator, visit)",
         ),
         "library/checkpoint_io.py": ("visit.save_state(accelerator, state_dir)",),
-        "library/args.py": ('"visit_plan_config"',),
+        "library/args.py": ('"visit_plan_config"', '"visit_latent_cache_dir"'),
     }
     for filename, markers in required.items():
         path = root / filename

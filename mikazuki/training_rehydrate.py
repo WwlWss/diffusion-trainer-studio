@@ -10,7 +10,7 @@ from pathlib import Path
 from mikazuki.multi_caption_config import rehydrate_multi_caption_policy
 from mikazuki.parameter_policy import validate_parameter_policy
 from mikazuki.sd3_full_bf16_scope import sd3_reproducible_blockers
-from mikazuki.training_data_contract import normalize_visit_plan_budget, validate_visit_plan_config
+from mikazuki.training_data_contract import normalize_visit_plan_options, validate_visit_plan_config
 from mikazuki.training_gui_args import (
     PRODIGY_TYPES,
     _arg_key,
@@ -159,8 +159,12 @@ def rehydrate_trainer_config(
     if "sd3_reproducible" in overrides:
         raise ValueError("Imported Trainer TOML must specify sd3_reproducible at the top level.")
     backend = "sdxl-finetune" if page_train_type == "sdxl-full" else page_train_type
-    normalize_visit_plan_budget(config, overrides)
+    normalize_visit_plan_options(config, backend, overrides)
     validate_visit_plan_config(config, backend, overrides)
+    # Import reads trainer flags. A GUI-only mode or a custom override would
+    # leave the directory on a hidden branch when the form infers cache mode.
+    if "visit_latent_cache_dir" in config and config.get("cache_latents_to_disk") is not True:
+        raise ValueError("导入含 visit_latent_cache_dir 的训练配置时，请在 TOML 顶层设置 cache_latents_to_disk=true。")
     parameter_policy_path = config.pop("parameter_policy_config", None)
     blockers = sd3_reproducible_blockers(
         {**config, **overrides}, train_type=page_train_type, component=bool(parameter_policy_path),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 from copy import copy
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -57,7 +58,12 @@ class VisitDataset(torch.utils.data.Dataset):
         self.base.process_caption = _verbatim
         self.memory = {}
         self.disk = None
-        self.output = Path(getattr(args, "output_dir", None) or ".").resolve()
+        from .visit_latent_cache import cache_root
+        self.cache_dir = cache_root(vars(args))
+        self.backend = backend
+        self.interpolation = getattr(args, "resize_interpolation", None)
+        self.store = None
+        self.start_batch = 0
 
     @property
     def datasets(self):
@@ -95,65 +101,130 @@ class VisitDataset(torch.utils.data.Dataset):
         info.image_size = tuple(self.schedule.sizes[2*index:2*index+2])
         info.bucket_reso, info.resized_size = self.schedule.buckets.select(*info.image_size)
         info.resize_interpolation = getattr(self.base, "resize_interpolation", None)
-        if self.disk:
-            info.latents_npz = str(self.disk / (fingerprint(key) + ".npz"))
+        if self.store:
+            info.latents_npz = str(self.store.path_for(info, key, self.schedule.image_digest(index)))
         return info
 
-    def _cache(self, disk, main, limit, encode):
+    def _rank_results(self, value):
+        if self.schedule.world_size == 1:
+            return [value]
+        results = [None] * self.schedule.world_size
+        torch.distributed.all_gather_object(results, value)
+        return results
+
+    def _cache(self, disk, limit, encode, model):
+        from .visit_latent_cache import FORMAT, LatentStore, encoder_identity
+
         _require(self.is_latent_cacheable(), "cache_latents incompatible with crop/color augmentation")
-        # Each run gets an isolated namespace. Never read sidecars next to the original images.
+        _require(type(limit) is int and limit > 0, "vae_batch_size must be positive")
         if disk:
-            from accelerate.utils import broadcast_object_list
-            nonce = [uuid.uuid4().hex if main else None]
-            if self.schedule.world_size > 1:
-                broadcast_object_list(nonce, from_process=0)
-            self.disk = self.output / ".visit-latents" / (self.schedule.fingerprint[:16] + "-" + str(nonce[0]))
-            # Every rank writes a disjoint asset set on the shared filesystem.
-            # A long cache warm-up on just rank zero can time out DDP barriers.
-            self.disk.mkdir(parents=True, exist_ok=True)
-        seen = set()
+            error, identity = None, None
+            try:
+                identity = encoder_identity(
+                    model, self.backend, self.plan.source_variant, flip=self.subset.flip_aug,
+                    alpha=self.subset.alpha_mask, interpolation=self.interpolation,
+                )
+            except Exception as exc:
+                error = f"rank {self.rank}: {exc}"
+            results = self._rank_results((error, identity))
+            errors = [msg for msg, _ in results if msg]
+            _require(not errors, f"cannot verify latent encoder: {errors}")
+            _require(len({key for _, key in results}) == 1, "ranks disagree on latent encoder")
+            self.disk = self.cache_dir / FORMAT / identity[:24]
+            self.store = LatentStore(self.disk, identity, self._anima, self.subset.flip_aug, self.subset.alpha_mask)
+
+        self.cache_stats = dict(assets=0, hits=0, encoded=0, invalid=0)
+        indices = enumerate(self.schedule.warm_indices(self.start_batch))
+        if self.schedule.world_size == 1:
+            self._warm(limit, encode, indices)
+        else:
+            # After a partial warm-up, one rank may have all hits while its
+            # peer has many misses. Bound the skew and propagate failures
+            # without waiting for the rest of a million-image plan.
+            while chunk := list(islice(indices, 128 * self.schedule.world_size)):
+                error = None
+                try:
+                    self._warm(limit, encode, chunk)
+                except Exception as exc:
+                    error = f"rank {self.rank}: {exc}"
+                errors = [msg for msg in self._rank_results(error) if msg]
+                _require(not errors, f"latent cache warm-up failed: {errors}")
+        if disk:
+            results = self._rank_results(self.cache_stats)
+            self.cache_stats = {k: sum(stats[k] for stats in results) for k in self.cache_stats}
+        if self.rank == 0:
+            print("Visit Plan latent cache", "disk" if disk else "memory per rank", self.cache_stats, flush=True)
+
+    def _warm(self, limit, encode, indices):
+        # The complete schedule remains available for diagnostics, but only
+        # remaining optimizer windows can consume images during this run.
+        schedule, store = self.schedule, self.store
+        stats = self.cache_stats
         pending = []
 
         def flush():
-            if pending:
-                try:
-                    encode([info for _, info in pending])
-                except Exception as exc:
-                    ids = [self.plan[int(info.image_key)].id for _, info in pending]
-                    raise RuntimeError(f"Visit Plan: latent cache failed for {ids}: {exc}") from exc
-                for key, info in pending:
-                    if not disk:
+            if not pending:
+                return
+            work = []
+            try:
+                for idx, asset, info in pending:
+                    if store:
+                        info.image = store.verified_image(info, schedule.image_digest(idx))
+                        target = Path(info.latents_npz)
+                        temp = store.temporary(target)
+                        info.latents_npz = str(temp)
+                        info.visit_latent_seed = int(target.stem[:16], 16) & ((1 << 63) - 1)
+                        work.append((temp, target, info))
+                encode([info for _, _, info in pending])
+                if store:
+                    for temp, target, info in work:
+                        store.publish(temp, target, info)
+                else:
+                    for _, asset, info in pending:
                         info.caption = ""
                         info.image = None
-                        self.memory[key] = info
-                pending.clear()
+                        self.memory[asset] = info
+                stats["encoded"] += len(pending)
+            except Exception as exc:
+                ids = [self.plan[idx].id for idx, _, _ in pending]
+                raise RuntimeError(f"Visit Plan: latent cache failed for {ids}: {exc}") from exc
+            finally:
+                for temp, _, _ in work:
+                    temp.unlink(missing_ok=True)
+            pending.clear()
 
-        for idx in self.schedule.order:
+        for number, idx in indices:
+            if store and number % schedule.world_size != self.rank:
+                continue
             visit = self.plan[idx]
-            key = visit.root, visit.image
-            if key in seen:
-                continue
-            seen.add(key)
-            if disk and (len(seen) - 1) % self.schedule.world_size != self.rank:
-                continue
-            item = self._info(idx, visit)
-            if pending and (len(pending) >= limit or pending[0][1].bucket_reso != item.bucket_reso):
+            asset = visit.root, visit.image
+            if stats["assets"] and stats["assets"] % 1000 == 0:
+                print(f"Visit Plan cache rank {self.rank}", stats, flush=True)
+            stats["assets"] += 1
+            info = self._info(idx, visit)
+            if store:
+                path = Path(info.latents_npz)
+                if store.hit(path):
+                    stats["hits"] += 1
+                    continue
+                if path.exists():
+                    stats["invalid"] += 1
+            if pending and (len(pending) >= limit or pending[0][2].bucket_reso != info.bucket_reso):
                 flush()
-            pending.append((key, item))
+            pending.append((idx, asset, info))
         flush()
 
     def new_cache_latents(self, model, accelerator):
         self.set_current_strategies()
         strategy = self.base.latents_caching_strategy
         sub = self.subset
-        self._cache(strategy.cache_to_disk, accelerator.is_main_process, strategy.batch_size or 1,
-                    lambda batch: strategy.cache_batch_latents(model, batch, sub.flip_aug, sub.alpha_mask, False))
-        accelerator.wait_for_everyone()
+        self._cache(strategy.cache_to_disk, strategy.batch_size or 1,
+                    lambda batch: strategy.cache_batch_latents(model, batch, sub.flip_aug, sub.alpha_mask, False), model)
 
     def cache_latents(self, vae, vae_batch_size=1, cache_to_disk=False, is_main_process=True):
         sub = self.subset
-        self._cache(cache_to_disk, is_main_process, vae_batch_size,
-                    lambda batch: self._latent_fn(vae, cache_to_disk, batch, sub.flip_aug, sub.alpha_mask, False))
+        self._cache(cache_to_disk, vae_batch_size,
+                    lambda batch: self._latent_fn(vae, cache_to_disk, batch, sub.flip_aug, sub.alpha_mask, False), vae)
 
     def __getitem__(self, index):
         if not 0 <= index < len(self):
@@ -216,6 +287,7 @@ class VisitRuntime:
         self.global_step = self.next_batch = self.consumed_windows = 0
         if getattr(args, "resume", None):
             self._restore(Path(args.resume))
+        self.dataset.start_batch = self.next_batch
         self._observed = self.next_batch
         if self.rank == 0:
             print("Visit Plan (one traversal, all cycles)", self.plan.fingerprint,

@@ -39,10 +39,17 @@ def validate_visit_plan_path(config: dict) -> None:
         raise ValueError("Visit Plan 需要填写 visit_plan_config 本地清单文件路径。")
 
 
-def normalize_visit_plan_budget(config: dict, overrides: dict | None) -> None:
-    """Compile quoted GUI integers before validating or reloading the numeric controls."""
+def normalize_visit_plan_options(config: dict, train_type: str, overrides: dict | None) -> None:
+    """Keep numeric controls and sparse trainer configs stable across GUI reloads."""
+    if config.get("visit_latent_cache_dir") in (None, ""):
+        config.pop("visit_latent_cache_dir", None)
     if "visit_plan_config" not in config:
         return
+    if train_type == "sdxl-finetune":
+        # The form defaults both toggles to true. CLI store_true flags default
+        # to false, so reloading an uncached or memory-only plan must say so.
+        config.setdefault("cache_latents_to_disk", False)
+        config.setdefault("cache_latents", config["cache_latents_to_disk"])
     for source in (config, overrides or {}):
         for key in ("train_batch_size", "gradient_accumulation_steps", "max_train_steps", "max_train_epochs"):
             value = source.get(key)
@@ -56,6 +63,8 @@ def validate_visit_plan_config(config: dict, train_type: str, overrides: dict | 
     overrides = overrides or {}
     if active and "gpu_ids" in overrides:
         raise ValueError("Visit Plan 请通过显卡设置选择 gpu_ids，不能在自定义参数中覆盖启动卡数。")
+    if "visit_latent_cache_dir" in overrides:
+        raise ValueError("请通过 Visit Plan 的 visit_latent_cache_dir 设置缓存目录，不能在自定义参数中覆盖。")
     if (
         "visit_plan_config" in overrides
         or (active and "dataset_source" in overrides)
@@ -68,14 +77,16 @@ def validate_visit_plan_config(config: dict, train_type: str, overrides: dict | 
     # they could shadow an already validated source or cache setting.
     for key, value in effective.items():
         if isinstance(value, dict) and (
-            active or "visit_plan_config" in value or value.get("dataset_source") == "visit_plan"
+            active or "visit_plan_config" in value or "visit_latent_cache_dir" in value
+            or value.get("dataset_source") == "visit_plan"
         ):
             raise ValueError(f"Visit Plan 仅支持顶层参数。请将 [{key}] 中的参数移到 TOML 顶层。")
-    if not active:
+    if not active and "visit_latent_cache_dir" not in effective:
         return
     from mikazuki.visit_plan import validate_config
 
-    validate_visit_plan_path(effective)
+    if active:
+        validate_visit_plan_path(effective)
     validate_config(effective, train_type)
 
 

@@ -17,6 +17,8 @@ _LAYOUT_ASSET = "layout.96d49288.js"
 _VISIT_PLAN_FORM = r"""__visitForm=(raw)=>{
     if(!raw || (t!=="anima-finetune" && t!=="sdxl-full")) return raw;
     const config={...raw};
+    const disk=t==="anima-finetune" ? config.anima_latent_cache_mode==="disk" : config.cache_latents_to_disk===true;
+    if(config.dataset_source!=="visit_plan" || !disk) delete config.visit_latent_cache_dir;
     if(config.dataset_source==="visit_plan"){
         for(const field of [
             "train_data_dir","reg_data_dir","in_json","dataset_config","prior_loss_weight",

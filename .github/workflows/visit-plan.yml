@@ -59,6 +59,8 @@ jobs:
           python -m pip install fastapi==0.95.1 uvicorn==0.22.0 httpx==0.24.1 websockets psutil pandas==2.2.3 python-multipart
       - name: Check portable plans, admission and round trips
         run: python -m unittest tests.test_visit_plan tests.test_visit_plan_gui tests.test_visit_plan_gui_api tests.test_visit_plan_progress -v
+      - name: Check capped scans, persistent latents, invalidation and interrupted warm-up
+        run: python -m unittest tests.test_visit_plan_index tests.test_visit_plan_latent_cache -v
       - name: Run the documented model-free checks
         run: |
           python -m tools.visit_plan example demo-visits
