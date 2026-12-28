@@ -1,0 +1,71 @@
+name: Visit Plan
+on:
+  pull_request:
+    paths:
+      - "**/*visit_plan*"
+      - ".github/workflows/visit-plan.yml"
+      - "mikazuki/anima_runtime.py"
+      - "mikazuki/training_*.py"
+      - "mikazuki/schema/*.ts"
+      - "mikazuki/app/training_api.py"
+      - "scripts/stable/sdxl_train.py"
+      - "scripts/stable/library/train_util.py"
+      - "sd-scripts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visit-plan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    name: Offline trainer and data contracts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      WANDB_MODE: disabled
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install CPU-only runtime
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.0 torchvision==0.22.0
+          python -m pip install accelerate==1.6.0 transformers==4.54.1 diffusers==0.32.1 einops==0.7.0 huggingface-hub==0.34.3 imagesize==1.4.1 numpy==1.26.4 opencv-python-headless==4.10.0.84 pillow==10.4.0 protobuf==3.20.3 rich==14.1.0 safetensors==0.4.5 scipy sentencepiece==0.2.1 tokenizers==0.21.4 toml==0.10.2 voluptuous==0.15.2 ftfy==6.3.1 pytorch-optimizer==3.10.0 schedulefree==1.4
+          python -m pip install fastapi==0.95.1 uvicorn==0.22.0 httpx==0.24.1 websockets psutil pandas==2.2.3 python-multipart
+      - name: Check portable plans, admission and round trips
+        run: python -m unittest tests.test_visit_plan tests.test_visit_plan_gui tests.test_visit_plan_gui_api tests.test_visit_plan_progress -v
+      - name: Verify two-rank losses, restart and unique ownership with Gloo
+        run: python -m unittest tests.test_visit_plan_ddp -v
+      - name: Run the staged Anima entry point
+        run: python -m unittest tests.test_visit_plan_anima -v
+      - name: Run the stable SDXL entry point
+        run: python -m unittest tests.test_visit_plan_sdxl -v
+      - name: Check existing caption behavior
+        run: python -m unittest tests.test_multi_caption_config tests.test_multi_caption_request_contract tests.test_multi_caption_safety tests.test_multi_caption_backend_matrix tests.test_multi_caption_runtime_parity -v
+      - name: Check source switching and exports in Chromium
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install playwright==1.58.0
+          python -m playwright install --with-deps chromium
+          python -m unittest tests.test_visit_plan_gui_browser -v

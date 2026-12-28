@@ -76,6 +76,20 @@ Schema.intersect([
         Schema.object({}),
     ]),
 
+    Schema.union([
+        Schema.intersect([
+            Schema.object({
+                model_type: Schema.const("anima").required(),
+                anima_training_mode: Schema.const("finetune").required(),
+            }),
+            SHARED_SCHEMAS.FULL_DATASET_SOURCE({
+                ...SHARED_SCHEMAS.FOLDER_FIELDS(),
+                dataset_config: Schema.string().role("filepicker", { type: "file" }).description("可选 sd-scripts 数据集 TOML/JSON。填写后覆盖目录与 metadata 设置。"),
+                in_json: Schema.string().role("filepicker", { type: "file" }).description("可选 metadata JSON。需同时填写训练图片目录。"),
+            }),
+        ]),
+        Schema.object(SHARED_SCHEMAS.FOLDER_FIELDS()),
+    ]),
     Schema.object(
         UpdateSchema(SHARED_SCHEMAS.RAW.DATASET_SETTINGS, {
             resolution: Schema.string().default("1024,1024").description("训练图片分辨率，宽x高。Anima 推荐从 1024,1024 起按数据集调整。"),
@@ -83,7 +97,7 @@ Schema.intersect([
             min_bucket_reso: Schema.number().default(256).description("arb 桶最小分辨率"),
             max_bucket_reso: Schema.number().default(2048).description("arb 桶最大分辨率"),
             bucket_reso_steps: Schema.number().default(64).description("arb 桶分辨率划分单位；Anima 要求可被 16 整除"),
-        })
+        }, ["train_data_dir", "reg_data_dir", "prior_loss_weight"])
     ).description("数据集设置"),
 
     Schema.union([
@@ -101,11 +115,9 @@ Schema.intersect([
         Schema.object({
             model_type: Schema.const("anima").required(),
             anima_training_mode: Schema.const("finetune").required(),
-            dataset_config: Schema.string().role('filepicker', { type: "file" }).description("多数据集/多 subset 的 sd-scripts dataset TOML/JSON。只有需要精细控制 repeats、bucket、subset 属性时才用；填写后普通 train_data_dir/in_json 会被忽略。"),
-            in_json: Schema.string().role('filepicker', { type: "file" }).description("metadata JSON 数据集模式；适合已有统一图片目录+metadata 的数据。普通文件夹+同名 txt caption 训练时留空。"),
             skip_image_resolution: Schema.string().description("跳过尺寸不超过阈值的图片，例如 512 或 512,768。用于清理过小素材；没有明确数据清洗需求时留空。"),
             resize_interpolation: Schema.union(["lanczos", "nearest", "bilinear", "linear", "bicubic", "cubic", "area"]).description("图像 resize 插值算法。通常留空使用 trainer 默认；照片/插画常见可选 lanczos/bicubic，只有明确比较插值影响时修改。"),
-        }).description("全参微调高级数据集来源（通常使用普通训练目录即可）").collapse(),
+        }).description("全参微调图像设置").collapse(),
         Schema.object({}),
     ]),
 
@@ -538,7 +550,7 @@ Schema.intersect([
         ]),
         Schema.intersect([
             Schema.object({ model_type: Schema.const("anima").required() }),
-            SHARED_SCHEMAS.CAPTION_MODE_ANIMA(
+            SHARED_SCHEMAS.WITHOUT_VISIT_PLAN(SHARED_SCHEMAS.CAPTION_MODE_ANIMA(
                 Schema.intersect([
                     Schema.object({
                         caption_extension: Schema.string().default(".txt").description("Caption 文件扩展名；默认 .txt。只有数据集使用其他后缀时修改。"),
@@ -559,7 +571,7 @@ Schema.intersect([
                         caption_tag_dropout_rate: Schema.number().min(0).max(1).step(0.01).description("按 tag dropout 概率"),
                     }).description("Standard Caption 高级增强").collapse(),
                 ])
-            ),
+            )),
         ]),
         Schema.object({}),
     ]),
@@ -658,7 +670,7 @@ Schema.intersect([
                 anima_training_mode: Schema.const("finetune").required(),
                 anima_precision_mode: Schema.union(["fp32", "mixed_fp16", "full_fp16", "mixed_bf16", "full_bf16"]).default("full_bf16").description("训练精度模式。4090/新卡通常优先 BF16；full_bf16 更省显存但更依赖模型/优化器兼容，mixed_bf16 更保守；FP32 主要用于排查数值问题。"),
                 anima_latent_cache_mode: Schema.union(["off", "memory", "disk"]).default("disk").description("VAE latent 缓存。Disk 是大多数全参训练的推荐默认；Memory 更快但吃 RAM；Off 允许像素级随机增强但每步都要跑 VAE。"),
-                anima_text_encoder_cache_mode: Schema.union(["off", "memory", "disk"]).default("disk").description("Qwen3 输出缓存。冻结 Qwen3 时通常选 Disk；训练 Qwen3 时必须 Off，因为文本编码器需要参与反向传播。"),
+                anima_text_encoder_cache_mode: Schema.union(["off", "memory", "disk"]).default("disk").description("Qwen3 输出缓存。Visit Plan 或训练 Qwen3 时必须选 Off。原有 Disk 预设与 Visit Plan 冲突。"),
             }).description("Anima 全参微调精度与缓存"),
             Schema.intersect([
                 Schema.object({

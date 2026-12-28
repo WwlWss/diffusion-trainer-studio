@@ -36,7 +36,7 @@ _BASIC_LORA_DEFAULTS = {
 }
 _PATH_FIELDS = {
     "pretrained_model_name_or_path", "train_data_dir", "reg_data_dir", "output_dir",
-    "network_weights", "dataset_config", "in_json", "vae", "ae", "t5xxl", "clip_l",
+    "network_weights", "dataset_config", "visit_plan_config", "in_json", "vae", "ae", "t5xxl", "clip_l",
     "qwen3", "prompt_file", "llm_adapter_path", "t5_tokenizer_path", "conditioning_data_dir",
 }
 _FLOAT_FIELDS = {

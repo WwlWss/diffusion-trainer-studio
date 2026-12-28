@@ -1,0 +1,428 @@
+"""Portable, ordered visit plans. No torch, model, private adapter or user code imports."""
+from __future__ import annotations
+
+from array import array
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+from itertools import accumulate
+import json
+import math
+import mmap
+import os
+from pathlib import Path, PureWindowsPath
+import random
+import re
+
+
+SCHEMA = "dts.visit_plan"
+ALGORITHM = "cycle-buckets-v1"
+BACKENDS = {"anima-finetune", "sdxl-finetune"}
+MAX_LINE = 4 * 1024 * 1024
+
+
+def _require(ok, message):
+    if not ok:
+        raise ValueError(f"Visit Plan: {message}")
+
+
+def _active(value):
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "no", "0", "off", "none")
+    return bool(value)
+
+
+def validate_config(config: dict, train_type: str) -> None:
+    """Shared validation *after* custom args and GUI normalization. No path access."""
+    path = config.get("visit_plan_config")
+    if path is None and config.get("dataset_source") != "visit_plan":
+        return
+    _require(train_type in BACKENDS, f"{train_type} 暂不支持，需使用 Anima 或 SDXL 全参微调")
+    _require(config.get("dataset_source") in (None, "", "visit_plan"),
+             "dataset_source conflicts with visit_plan_config")
+    _require(isinstance(path, (str, os.PathLike)) and str(path).strip(), "请指定 visit_plan_config 清单")
+    groups = (
+        ("只能保留计划数据源", "train_data_dir dataset_config in_json reg_data_dir dataset_class "
+         "conditioning_data_dir multi_caption_config validation_data_dir"),
+        ("请关闭文本编码输出缓存，包括磁盘缓存", "cache_text_encoder_outputs cache_text_encoder_outputs_to_disk "
+         "cache_text_encoder_outputs_to_disk_legacy"),
+        ("必须使用计划原文，请关闭文本改写", "enable_wildcard shuffle_caption caption_dropout_rate caption_tag_dropout_rate "
+         "caption_dropout_every_n_epochs token_warmup_step caption_prefix caption_suffix secondary_separator "
+         "weighted_captions caption_replacement replace_caption caption_replacements"),
+        ("此模式无法确保逐次展示语义，请关闭", "deepspeed fused_backward_pass fused_optimizer_groups "
+         "resume_from_huggingface save_state_to_huggingface train_inpainting masked_loss skip_until_initial_step "
+         "initial_epoch initial_step skip_first_n_batches split_batches skip_image_resolution face_crop_aug_range"),
+    )
+    errors = []
+    for advice, names in groups:
+        keys = [k for k in names.split() if bool(config.get(k))]
+        if keys:
+            errors.append(f"{', '.join(keys)} {advice}")
+    if config.get("caption_mode") not in (None, "", "standard", "visit_plan"):
+        errors.append("caption_mode 不能同时使用 Multi-Caption")
+    if config.get("anima_text_encoder_cache_mode") not in (None, "", "off"):
+        errors.append("anima_text_encoder_cache_mode 请设为 off")
+    length = config.get("max_token_length")
+    if train_type == "sdxl-finetune" and length is not None and (type(length) is not int or length not in (75, 150, 225)):
+        errors.append("max_token_length 只支持 75/150/225")
+    if train_type == "anima-finetune":
+        for key in ("qwen3_max_token_length", "t5_max_token_length"):
+            if config.get(key) is not None and (type(config[key]) is not int or config[key] < 1):
+                errors.append(f"{key} 需要正整数")
+    for key in ("dataset_repeats", "num_repeats", "subset_repeats", "max_train_epochs"):
+        if config.get(key) not in (None, "", 1, "1"):
+            errors.append(f"{key} 只能为 1，一次遍历包含全部 cycle")
+    if any(config.get(k) for k in ("cache_latents", "cache_latents_to_disk")):
+        for key in ("color_aug", "random_crop"):
+            if config.get(key):
+                errors.append(f"cache_latents 不能和 {key} 同时使用")
+    _require(not errors, "；".join(errors))
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        _require(key not in result, f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _json(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
+
+
+def _relative(path):
+    # Check Windows drive/UNC semantics even when preparing on POSIX.
+    _require(isinstance(path, str) and path.strip() and "\0" not in path and ":" not in path,
+             "invalid relative path")
+    parts = path.replace("\\", "/").split("/")
+    _require(all(part and part.rstrip(" .") and part not in (".", "..") for part in parts)
+             and not PureWindowsPath(path).is_absolute(), "absolute/traversal path")
+    return parts
+
+
+def _inside(root: Path, name: str) -> Path:
+    path = root.joinpath(*_relative(name)).resolve(strict=True)
+    _require(path.is_relative_to(root) and path.is_file(), "file resolves outside its declared root or is not a file")
+    return path
+
+
+def fingerprint(data):
+    return sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Visit:
+    cycle: int
+    pos: int
+    root: str
+    image: str
+    caption: str
+
+    @property
+    def id(self):
+        return self.cycle, self.pos
+
+
+class VisitPlan:
+    """One verified byte-offset table, no resident caption dictionary.
+
+    Read-only mappings are opened separately by each worker, including after fork.
+    Offsets are rebuilt from the verified stream, never unpickled from the data directory.
+    """
+    def __init__(self, path):
+        self.manifest = Path(path).expanduser().resolve(strict=True)
+        _require(self.manifest.stat().st_size <= MAX_LINE, "manifest too large")
+        data = _json(self.manifest.read_bytes())
+        _require(isinstance(data, dict) and data.get("format") == SCHEMA and
+                 type(data.get("version")) is int and data["version"] == 1, "invalid format/version")
+        self.source_variant = data.get("source_variant")
+        _require(self.source_variant in ("1024", "1536"), "source_variant must be '1024' or '1536'")
+        counts = data.get("cycle_counts")
+        _require(isinstance(counts, list) and counts and all(type(n) is int and n >= 0 for n in counts)
+                 and sum(counts) > 0, "invalid cycle_counts")
+        self.cycle_counts = tuple(counts)
+        self.ends = tuple(accumulate(counts))
+        parent = self.manifest.parent
+        roots = data.get("roots")
+        _require(isinstance(roots, dict) and roots, "missing roots")
+        self.roots = {}
+        for key, value in roots.items():
+            _require(key.strip() and isinstance(value, str) and value.strip() and "\0" not in value, "invalid root")
+            self.roots[key] = (parent / value).resolve()
+        self.path = _inside(parent, data.get("visits"))
+        expected = data.get("visits_sha256")
+        _require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected), "invalid visits_sha256")
+        self._mapping = None
+        self._pid = None
+        self._stamp = self._signature()
+        self.offsets = array("Q", [0])
+        self.checks = array("Q")
+        digest = sha256()
+        with self.path.open("rb", buffering=1024 * 1024) as f:
+            for cycle, count in enumerate(counts, 1):
+                for pos in range(count):
+                    raw = f.readline(MAX_LINE + 1)
+                    _require(0 < len(raw) <= MAX_LINE, f"({cycle}, {pos}) missing/oversized record")
+                    self._decode(raw, cycle, pos)
+                    digest.update(raw)
+                    self.checks.append(int.from_bytes(sha256(raw).digest()[:8], "big"))
+                    self.offsets.append(self.offsets[-1] + len(raw))
+            _require(not f.read(1), "extra records after cycle_counts")
+        _require(digest.hexdigest() == expected and self._signature() == self._stamp, "visits_sha256 mismatch or file changed")
+        self.fingerprint = fingerprint([SCHEMA, 1, self.source_variant, counts, sorted(roots), expected])
+
+    def _signature(self):
+        st = self.path.stat()
+        return st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino
+
+    def _decode(self, raw, cycle, pos):
+        try:
+            row = _json(raw)
+            if not isinstance(row, dict) or set(row) != {"cycle", "pos", "root", "image", "caption"}:
+                raise ValueError("expected exactly cycle, pos, root, image, caption")
+            visit = Visit(**row)
+            _require(type(visit.cycle) is int and type(visit.pos) is int and visit.id == (cycle, pos),
+                     "duplicate, missing or unordered cycle/pos")
+            _require(isinstance(visit.root, str) and visit.root in self.roots, "unknown root")
+            _relative(visit.image)
+            _require(isinstance(visit.caption, str) and visit.caption.strip() and "\0" not in visit.caption,
+                     "empty/invalid caption")
+            visit.caption.encode("utf-8")
+            visit.image.encode("utf-8")
+            return visit
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise ValueError(f"Visit Plan ({cycle}, {pos}): {exc}") from exc
+
+    def __len__(self):
+        return self.ends[-1]
+
+    def __getstate__(self):
+        return dict(self.__dict__, _mapping=None, _pid=None)
+
+    def close(self):
+        if self._mapping is not None:
+            self._mapping.close()
+            self._mapping = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __getitem__(self, index: int) -> Visit:
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if self._mapping is None or self._pid != os.getpid():
+            self.close()
+            _require(self._stamp == self._signature(), "visits file changed after indexing")
+            with self.path.open("rb") as f:
+                self._mapping = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            self._pid = os.getpid()
+        c = bisect_right(self.ends, index)
+        pos = index - (self.ends[c-1] if c else 0)
+        raw = self._mapping[self.offsets[index]:self.offsets[index+1]]
+        _require(int.from_bytes(sha256(raw).digest()[:8], "big") == self.checks[index],
+                 f"({c+1}, {pos}) record changed after indexing")
+        return self._decode(raw, c+1, pos)
+
+    def at(self, cycle, pos):
+        _require(type(cycle) is int and type(pos) is int and 1 <= cycle <= len(self.ends)
+                 and 0 <= pos < self.cycle_counts[cycle-1], f"invalid ID ({cycle}, {pos})")
+        return self[(self.ends[cycle-2] if cycle > 1 else 0) + pos]
+
+    def locate(self, visit):
+        try:
+            return _inside(self.roots[visit.root], visit.image)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"Visit Plan {visit.id}: image missing or outside root: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class BucketSettings:
+    resolution: tuple
+    enabled: bool
+    minimum: int
+    maximum: int
+    stride: int
+    no_upscale: bool
+
+    @classmethod
+    def create(cls, config, variant, backend):
+        raw = config.get("resolution") or variant
+        if isinstance(raw, str):
+            raw = raw.lower().replace("x", ",").split(",")
+        if isinstance(raw, int):
+            raw = (raw, raw)
+        res = tuple(map(int, raw))
+        if len(res) == 1:
+            res = res * 2
+        align = 16 if backend == "anima-finetune" else 32
+        _require(len(res) == 2 and all(v > 0 and v % align == 0 for v in res), f"resolution must align to {align}")
+        stride = int(config.get("bucket_reso_steps") or 64)
+        _require(stride > 0 and stride % align == 0, f"bucket_reso_steps must be divisible by {align}")
+        lo = int(config.get("min_bucket_reso") or 256)
+        hi = int(config.get("max_bucket_reso") or 1024)
+        _require(0 < lo <= hi, "invalid min_bucket_reso / max_bucket_reso")
+        if _active(config.get("enable_bucket")) and not _active(config.get("bucket_no_upscale")):
+            _require(stride <= min(res) and lo <= min(res) and hi >= max(res),
+                     "resolution must be within min_bucket_reso / max_bucket_reso and at least bucket_reso_steps")
+        return cls(res, _active(config.get("enable_bucket")), max(stride, lo // stride * stride),
+                   math.ceil(hi / stride) * stride, stride, _active(config.get("bucket_no_upscale")))
+
+    @lru_cache(maxsize=32)
+    def sizes(self):
+        if not self.enabled:
+            return [self.resolution]
+        area = math.prod(self.resolution)
+        sizes = {(math.isqrt(area) // self.stride * self.stride,) * 2}
+        for w in range(self.minimum, self.maximum + 1, self.stride):
+            h = min(self.maximum, area // w // self.stride * self.stride)
+            if h >= self.minimum:
+                sizes.update(((w, h), (h, w)))
+        return sorted(sizes)
+
+    @lru_cache(maxsize=32768)
+    def select(self, w, h):
+        """Use the same area-limited grid for preview and both consumers."""
+        ratio = w / h
+        area = math.prod(self.resolution)
+        if self.enabled and self.no_upscale:
+            def rounded(x):
+                return max(self.stride, int(x + 0.5) // self.stride * self.stride)
+            resized = (w, h)
+            if w * h > area:
+                width, height = rounded(math.sqrt(area * ratio)), rounded(math.sqrt(area / ratio))
+                if abs(width / rounded(width / ratio) - ratio) < abs(rounded(height * ratio) / height - ratio):
+                    resized = width, round(width / ratio)
+                else:
+                    resized = round(height * ratio), height
+            target = tuple(x // self.stride * self.stride for x in resized)
+        else:
+            target = min(self.sizes(), key=lambda size: abs(size[0] / size[1] - ratio))
+            scale = max(target[0] / w, target[1] / h)
+            resized = int(w * scale + .5), int(h * scale + .5)
+        _require(min(target) > 0, "image too small for bucket_no_upscale / bucket_reso_steps")
+        return target, resized
+
+
+def _positive(config, key, default=1):
+    value = config.get(key)
+    if value is None or value == "":
+        return default
+    _require(type(value) is int or isinstance(value, str) and value.isdecimal(), f"invalid {key}")
+    _require(int(value) > 0, f"{key} must be positive")
+    return int(value)
+
+
+class VisitSchedule:
+    """One deterministic global list of same-shape batches. No distributed resampling."""
+    def __init__(self, plan, config, backend, *, world_size=1):
+        from PIL import Image
+
+        self.plan = plan
+        self.batch = _positive(config, "train_batch_size")
+        self.accumulation = _positive(config, "gradient_accumulation_steps")
+        self.world_size = world_size
+        self.seed = int(config.get("seed") or 0)
+        self.buckets = BucketSettings.create(config, plan.source_variant, backend)
+        _require(type(world_size) is int and world_size >= 1, "invalid world size")
+        self.width = world_size * self.batch
+        self.order = array("Q")
+        self.starts = array("Q", [0])
+        self.cycle_ends = []
+        self.sizes = array("I")
+        sources = sha256()
+        assets = {}
+        offset = 0
+        for cycle, n in enumerate(plan.cycle_counts, 1):
+            bins = defaultdict(lambda: array("Q"))
+            for index in range(offset, offset + n):
+                v = plan[index]
+                key = (v.root, v.image)
+                try:
+                    size = assets.get(key)
+                    if size is None:
+                        path = plan.locate(v)
+                        with path.open("rb") as f:
+                            with Image.open(f) as img:
+                                size = img.size
+                                img.verify()
+                            f.seek(0)
+                            for block in iter(lambda: f.read(1 << 20), b""):
+                                sources.update(block)
+                        assets[key] = size
+                    target, _ = self.buckets.select(*size)
+                except Exception as exc:
+                    raise ValueError(f"Visit Plan {v.id}: cannot inspect image: {exc}") from exc
+                self.sizes.extend(size)
+                bins[target].append(index)
+            # Compact bucket slices, with a single seeded permutation per cycle.
+            keys = sorted(bins)
+            groups = array("Q", (b << 40 | i for b, key in enumerate(keys) for i in range(0, len(bins[key]), self.width)))
+            random.Random(self.seed + cycle).shuffle(groups)
+            for token in groups:
+                start = token & ((1 << 40) - 1)
+                self.order.extend(bins[keys[token >> 40]][start:start + self.width])
+                self.starts.append(len(self.order))
+            offset += n
+            self.cycle_ends.append(len(self))
+        self.assets = len(assets)
+        self.inputs_digest = sources.hexdigest()
+        self.ends = array("Q")
+        start = 0
+        for last in self.cycle_ends:
+            self.ends.extend(min(i + self.accumulation, last) for i in range(start, last, self.accumulation))
+            start = last
+        self.steps = _positive(config, "max_train_steps", len(self.ends))
+        _require(self.steps <= len(self.ends), f"max_train_steps exceeds one plan ({len(self.ends)}); replay is disabled")
+        self.stop = self.ends[self.steps - 1]
+        self.details = dict(algorithm=ALGORITHM, backend=backend, seed=self.seed, batch=self.batch,
+                            world_size=world_size, gradient_accumulation_steps=self.accumulation, max_train_steps=self.steps,
+                            buckets=vars(self.buckets), source_variant=plan.source_variant, inputs_sha256=self.inputs_digest,
+                            order_sha256=sha256(self.order).hexdigest(), boundaries_sha256=sha256(self.starts).hexdigest(),
+                            component=bool(config.get("parameter_policy_config")),
+                            settings={k: config.get(k) for k in ("flip_aug", "color_aug", "random_crop", "alpha_mask",
+                                       "train_qwen3_text_encoder", "train_text_encoder", "train_text_encoder1", "train_text_encoder2",
+                                       "resize_interpolation", "max_token_length", "t5_max_token_length", "qwen3_max_token_length")})
+        self.fingerprint = fingerprint(self.details)
+
+    def __len__(self):
+        return len(self.starts) - 1
+
+    def local(self, batch, rank):
+        _require(0 <= rank < self.world_size and 0 <= batch < len(self), "invalid rank/batch")
+        start = self.starts[batch] + rank * self.batch
+        stop = min(start + self.batch, self.starts[batch+1])
+        return self.order[start:stop]
+
+    def window(self, batch):
+        step = bisect_right(self.ends, batch)
+        start = self.ends[step-1] if step else 0
+        end = self.ends[step]
+        return start, end, self.starts[end] - self.starts[start]
+
+    def budget(self):
+        return dict(total_visits=len(self.plan), unique_images=self.assets, world_size=self.world_size,
+                    per_device_batch_size=self.batch, gradient_accumulation_steps=self.accumulation,
+                    cycle_batch_ends=self.cycle_ends, batches_per_rank=len(self),
+                    planned_batches_per_rank=self.stop, optimizer_steps=self.steps,
+                    full_optimizer_steps=len(self.ends), scheduled_visits=self.starts[self.stop],
+                    remaining_visits=len(self.plan)-self.starts[self.stop], truncated=self.stop < len(self),
+                    placeholders=sum(max(0, self.world_size - math.ceil((b-a)/self.batch))
+                                     for a, b in zip(self.starts, self.starts[1:self.stop+1])))
+
+
+def preflight(config: dict, train_type: str, *, inspect_images: bool = True) -> dict:
+    validate_config(config, train_type)
+    with VisitPlan(config["visit_plan_config"]) as plan:
+        result = dict(fingerprint=plan.fingerprint, cycle_counts=list(plan.cycle_counts), total_visits=len(plan),
+                      source_variant=plan.source_variant, backend=train_type, budget=None,
+                      images_checked=inspect_images, text_cache="off")
+        if inspect_images:
+            schedule = VisitSchedule(plan, config, train_type, world_size=_positive(config, "world_size"))
+            result.update(budget=schedule.budget(), schedule_fingerprint=schedule.fingerprint)
+        return result

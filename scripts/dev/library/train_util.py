@@ -4437,6 +4437,8 @@ def verify_training_args(
         args,
         parameter_policy_runtime_enabled=parameter_policy_runtime_enabled,
     )
+    if getattr(args, "visit_plan_config", None) is not None or getattr(args, "dataset_source", None) == "visit_plan":
+        raise ValueError("This trainer does not support visit_plan_config. Use stable SDXL or Anima full fine-tuning.")
 
     enable_high_vram(args)
 
@@ -4799,6 +4801,10 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
         # if value is dict, save all key and value into one dict
         for key, value in section_dict.items():
             ignore_nesting_dict[key] = value
+
+    # TOML can supply keys even when argparse has no corresponding option.
+    if "visit_plan_config" in ignore_nesting_dict or ignore_nesting_dict.get("dataset_source") == "visit_plan":
+        raise ValueError("This trainer does not support visit_plan_config. Use stable SDXL or Anima full fine-tuning.")
 
     # Direct Trainer acknowledgement is a one-invocation CLI control.  TOML
     # must never be able to seed the argparse Namespace with this field.

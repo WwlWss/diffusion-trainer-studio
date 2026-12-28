@@ -1,9 +1,12 @@
 # training with captions
 
 import argparse
+import itertools
 import math
 import os
+import sys
 from multiprocessing import Value
+from pathlib import Path
 from typing import List
 import toml
 
@@ -96,9 +99,26 @@ def append_block_lr_to_logs(block_lrs, logs, lr_scheduler, optimizer_type):
     train_util.append_lr_to_logs_with_names(logs, lr_scheduler, optimizer_type, names)
 
 
+def _validate_visit_plan(args, *, require_file=True):
+    # A path-run script may only have scripts/stable on sys.path.
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from mikazuki.visit_plan import validate_config
+
+    validate_config(vars(args), "sdxl-finetune")
+    if not args.visit_plan_config or (require_file and not Path(args.visit_plan_config).expanduser().is_file()):
+        raise ValueError(f"visit_plan_config must point to a plan file: {args.visit_plan_config}")
+
+
 def train(args):
     if "experimental_full_bf16_ack" in vars(args):
         raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
+    visit_requested = (
+        getattr(args, "visit_plan_config", None) is not None or getattr(args, "dataset_source", None) == "visit_plan"
+    )
+    if not visit_requested and getattr(args, "max_train_steps", None) is None:
+        args.max_train_steps = 1600
     parameter_policy_requested = bool(
         str(getattr(args, "parameter_policy_config", "") or "").strip()
     )
@@ -111,14 +131,17 @@ def train(args):
         from mikazuki import parameter_policy_legacy_admission as legacy_admission
 
         admission_intent, initial_snapshot = legacy_admission.begin(args, train_type="sdxl-finetune")
+    if visit_requested:
+        _validate_visit_plan(args)
     train_util.verify_training_args(
         args,
         parameter_policy_runtime_enabled=parameter_policy_requested,
+        visit_plan_runtime_enabled=visit_requested,
     )
     train_util.prepare_dataset_args(args, True)
     sdxl_train_util.verify_sdxl_training_args(args)
     deepspeed_utils.prepare_deepspeed_args(args)
-    if parameter_policy_requested:
+    if parameter_policy_requested and not visit_requested:
         admission_snapshot = legacy_admission.after_normalization(
             args, initial_snapshot, admission_intent,
         )
@@ -149,7 +172,17 @@ def train(args):
     tokenizer1, tokenizer2 = sdxl_train_util.load_tokenizers(args)
 
     # データセットを準備する
-    if args.dataset_class is None:
+    visit = None
+    if visit_requested:
+        from mikazuki.visit_plan_runtime import VisitRuntime
+
+        visit = VisitRuntime(args, "sdxl-finetune", dataset_module=train_util, tokenizer=[tokenizer1, tokenizer2])
+        train_dataset_group = visit.dataset
+        # The plan resolves the effective step budget. Bind the same final
+        # namespace that the Component session and its scheduler will receive.
+        if parameter_policy_requested:
+            admission_snapshot = legacy_admission.after_normalization(args, initial_snapshot, admission_intent)
+    elif args.dataset_class is None:
         blueprint_generator = BlueprintGenerator(ConfigSanitizer(True, True, args.masked_loss, True))
         if args.dataset_config is not None:
             logger.info(f"Load dataset config from {args.dataset_config}")
@@ -201,13 +234,20 @@ def train(args):
 
     current_epoch = Value("i", 0)
     current_step = Value("i", 0)
-    ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
-    collator = train_util.collator_class(current_epoch, current_step, ds_for_collator)
-
     train_dataset_group.verify_bucket_reso_steps(32)
 
+    if visit is not None and visit.world_size == 1 and visit.finished:
+        logger.info("Visit Plan already complete. No batches remain.")
+        return
     if args.debug_dataset:
-        train_util.debug_dataset(train_dataset_group, True)
+        if visit is not None:
+            preview = train_dataset_group[0]
+            logger.info(
+                "Visit Plan preview: IDs=%s, CLIP-L=%s, CLIP-bigG=%s",
+                preview["visit_ids"], tuple(preview["input_ids"].shape), tuple(preview["input_ids2"].shape),
+            )
+        else:
+            train_util.debug_dataset(train_dataset_group, True)
         return
     if len(train_dataset_group) == 0:
         logger.error(
@@ -228,6 +268,14 @@ def train(args):
     # acceleratorを準備する
     logger.info("prepare accelerator")
     accelerator = train_util.prepare_accelerator(args)
+    if visit is not None:
+        # All ranks must agree on the complete plan and cursor before a rank
+        # can exit, create a latent cache, or start any model collectives.
+        visit.verify_ranks(accelerator)
+        if visit.finished:
+            accelerator.print("Visit Plan already complete. No batches remain.")
+            accelerator.end_training()
+            return
 
     # mixed precisionに対応した型を用意しておき適宜castする
     weight_dtype, save_dtype = train_util.prepare_dtype(args)
@@ -515,18 +563,23 @@ def train(args):
 
     # dataloaderを準備する
     # DataLoaderのプロセス数：0 は persistent_workers が使えないので注意
-    n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
-    train_dataloader = torch.utils.data.DataLoader(
-        train_dataset_group,
-        batch_size=1,
-        shuffle=True,
-        collate_fn=collator,
-        num_workers=n_workers,
-        persistent_workers=args.persistent_data_loader_workers,
-    )
+    if visit is not None:
+        train_dataloader = visit.dataloader(accelerator)
+    else:
+        ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
+        collator = train_util.collator_class(current_epoch, current_step, ds_for_collator)
+        n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
+        train_dataloader = torch.utils.data.DataLoader(
+            train_dataset_group,
+            batch_size=1,
+            shuffle=True,
+            collate_fn=collator,
+            num_workers=n_workers,
+            persistent_workers=args.persistent_data_loader_workers,
+        )
 
     # 学習ステップ数を計算する
-    if args.max_train_epochs is not None:
+    if visit is None and args.max_train_epochs is not None:
         args.max_train_steps = args.max_train_epochs * math.ceil(
             len(train_dataloader) / accelerator.num_processes / args.gradient_accumulation_steps
         )
@@ -538,11 +591,14 @@ def train(args):
     train_dataset_group.set_max_train_steps(args.max_train_steps)
 
     # lr schedulerを用意する
+    # A plan already assigns each rank its part of a global update. Its
+    # scheduler counts optimizer updates, including for integer warmup steps.
+    scheduler_processes = 1 if visit is not None else accelerator.num_processes
     if parameter_policy_session is not None:
         scheduler_factory = parameter_policy_bridge.make_legacy_scheduler_factory(
             args=args,
             get_scheduler_fix=train_util.get_scheduler_fix,
-            num_processes=accelerator.num_processes,
+            num_processes=scheduler_processes,
         )
         lr_scheduler = parameter_policy_session.build_scheduler(scheduler_factory)
     elif args.fused_optimizer_groups:
@@ -550,7 +606,7 @@ def train(args):
         lr_schedulers = [train_util.get_scheduler_fix(args, optimizer, accelerator.num_processes) for optimizer in optimizers]
         lr_scheduler = lr_schedulers[0]  # avoid error in the following code
     else:
-        lr_scheduler = train_util.get_scheduler_fix(args, optimizer, accelerator.num_processes)
+        lr_scheduler = train_util.get_scheduler_fix(args, optimizer, scheduler_processes)
 
     # 実験的機能：勾配も含めたfp16/bf16学習を行う　モデル全体をfp16/bf16にする
     if args.full_fp16:
@@ -596,7 +652,15 @@ def train(args):
             text_encoder1 = accelerator.prepare(text_encoder1)
         if train_text_encoder2:
             text_encoder2 = accelerator.prepare(text_encoder2)
-        optimizer, train_dataloader, lr_scheduler = accelerator.prepare(optimizer, train_dataloader, lr_scheduler)
+        if visit is not None:
+            # Passing the plan loader to prepare would shard and pad it again.
+            optimizer, lr_scheduler = accelerator.prepare(optimizer, lr_scheduler)
+            lr_scheduler.split_batches = True
+            training_models = [model for model, enabled in (
+                (unet, train_unet), (text_encoder1, train_text_encoder1), (text_encoder2, train_text_encoder2)
+            ) if enabled]
+        else:
+            optimizer, train_dataloader, lr_scheduler = accelerator.prepare(optimizer, train_dataloader, lr_scheduler)
 
     if parameter_policy_session is not None:
         parameter_policy_session.finalize_after_prepare(
@@ -686,8 +750,11 @@ def train(args):
                         num_parameters_per_group[opt_idx] += 1
 
     # epoch数を計算する
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
-    num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
+    if visit is not None:
+        num_train_epochs = 1
+    else:
+        num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+        num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
     if (args.save_n_epoch_ratio is not None) and (args.save_n_epoch_ratio > 0):
         args.save_every_n_epochs = math.floor(num_train_epochs / args.save_n_epoch_ratio) or 1
 
@@ -695,7 +762,8 @@ def train(args):
     # total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
     accelerator.print("running training / 学習開始")
     accelerator.print(f"  num examples / サンプル数: {train_dataset_group.num_train_images}")
-    accelerator.print(f"  num batches per epoch / 1epochのバッチ数: {len(train_dataloader)}")
+    batches_per_epoch = visit.total_batches if visit is not None else len(train_dataloader)
+    accelerator.print(f"  num batches per epoch / 1epochのバッチ数: {batches_per_epoch}")
     accelerator.print(f"  num epochs / epoch数: {num_train_epochs}")
     accelerator.print(
         f"  batch size per device / バッチサイズ: {', '.join([str(d.batch_size) for d in train_dataset_group.datasets])}"
@@ -706,8 +774,10 @@ def train(args):
     accelerator.print(f"  gradient accumulation steps / 勾配を合計するステップ数 = {args.gradient_accumulation_steps}")
     accelerator.print(f"  total optimization steps / 学習ステップ数: {args.max_train_steps}")
 
-    progress_bar = tqdm(range(args.max_train_steps), smoothing=0, disable=not accelerator.is_local_main_process, desc="steps")
-    global_step = 0
+    global_step = visit.global_step if visit is not None else 0
+    progress_bar = tqdm(
+        total=args.max_train_steps, initial=global_step, smoothing=0, disable=not accelerator.is_local_main_process, desc="steps"
+    )
 
     noise_scheduler = DDPMScheduler(
         beta_start=0.00085, beta_end=0.012, beta_schedule="scaled_linear", num_train_timesteps=1000, clip_sample=False
@@ -755,7 +825,11 @@ def train(args):
             if args.fused_optimizer_groups:
                 optimizer_hooked_count = {i: 0 for i in range(len(optimizers))}  # reset counter for each step
 
-            with accelerator.accumulate(*training_models):
+            accumulation = (
+                visit.accumulate(accelerator, batch, *training_models)
+                if visit is not None else accelerator.accumulate(*training_models)
+            )
+            with accumulation:
                 if "latents" in batch and batch["latents"] is not None:
                     latents = batch["latents"].to(accelerator.device).to(dtype=weight_dtype)
                 else:
@@ -854,7 +928,8 @@ def train(args):
                     target = noise
 
                 if (
-                    args.min_snr_gamma
+                    visit is not None
+                    or args.min_snr_gamma
                     or args.scale_v_pred_loss_like_noise_pred
                     or args.v_pred_like_loss
                     or args.debiased_estimation_loss
@@ -877,7 +952,7 @@ def train(args):
                     if args.debiased_estimation_loss:
                         loss = apply_debiased_estimation(loss, timesteps, noise_scheduler, args.v_parameterization)
 
-                    loss = loss.mean()  # mean over batch dimension
+                    loss = visit.loss(loss, batch) if visit is not None else loss.mean()
                 else:
                     loss = train_util.conditional_loss(
                         noise_pred.float(), target.float(), reduction="mean", loss_type=args.loss_type, huber_c=huber_c
@@ -906,9 +981,14 @@ def train(args):
                             lr_schedulers[i].step()
 
             # Checks if the accelerator has performed an optimization step behind the scenes
-            if accelerator.sync_gradients:
+            did_update = accelerator.sync_gradients
+            if did_update and visit is not None:
+                global_step = visit.commit(batch, accelerator)
+                did_update = not accelerator.optimizer_step_was_skipped
+            if did_update:
                 progress_bar.update(1)
-                global_step += 1
+                if visit is None:
+                    global_step += 1
 
                 optimizer_eval_fn()
                 sdxl_train_util.sample_images(
@@ -946,6 +1026,8 @@ def train(args):
                             logit_scale,
                             ckpt_info,
                         )
+                    if visit is not None and args.save_state:
+                        train_util.save_and_remove_state_stepwise(args, accelerator, global_step, visit=visit)
                 optimizer_train_fn()
 
             current_loss = loss.detach().item()  # 平均なのでbatch sizeは関係ないはず
@@ -996,6 +1078,8 @@ def train(args):
                     logit_scale,
                     ckpt_info,
                 )
+            if visit is not None and args.save_state and (epoch + 1) % args.save_every_n_epochs == 0:
+                train_util.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1, visit=visit)
 
         sdxl_train_util.sample_images(
             accelerator,
@@ -1017,9 +1101,13 @@ def train(args):
     text_encoder2 = accelerator.unwrap_model(text_encoder2)
 
     optimizer_eval_fn()
+    # The one plan epoch ends here, including a partial last accumulation.
+    # Save on all ranks before Accelerate tears down the process group.
+    if visit is not None and (args.save_state or args.save_state_on_train_end):
+        train_util.save_state_on_train_end(args, accelerator, visit=visit)
     accelerator.end_training()
 
-    if args.save_state or args.save_state_on_train_end:
+    if visit is None and (args.save_state or args.save_state_on_train_end):
         train_util.save_state_on_train_end(args, accelerator)
 
     del accelerator  # この後メモリを使うのでこれは消す
@@ -1050,7 +1138,10 @@ def setup_parser() -> argparse.ArgumentParser:
     add_logging_arguments(parser)
     train_util.add_sd_models_arguments(parser)
     train_util.add_dataset_arguments(parser, True, True, True)
-    train_util.add_training_arguments(parser, False)
+    train_util.add_training_arguments(parser, False, support_visit_plan=True)
+    parser.add_argument(
+        "--visit_plan_config", help="DTS Visit Plan JSON manifest. One epoch traverses all plan cycles once."
+    )
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_sd_saving_arguments(parser)
@@ -1102,6 +1193,8 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
+    if args.output_config and args.visit_plan_config is not None:
+        _validate_visit_plan(args, require_file=False)
     args = train_util.read_config_from_file(args, parser)
 
     train(args)

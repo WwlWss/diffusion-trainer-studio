@@ -1,0 +1,260 @@
+"""Visit Plan across the real Schemastery pages and DTS HTTP handlers.
+
+The launch boundary is intercepted before spawning a training process.
+"""
+
+import asyncio
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+import toml
+
+from mikazuki.app import training_api as api
+from mikazuki.app.models import APIResponseSuccess
+from mikazuki.frontend_training_patch import patch_training_layout_js
+from mikazuki.training_pages import VIRTUAL_TRAINING_PAGES
+from tests.test_visit_plan_gui import PAGES, PLAN
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "frontend/dist/assets"
+LAYOUT = ASSETS / "layout.96d49288.js"
+
+
+def request(handler, page, config):
+    class Request:
+        async def body(self):
+            return json.dumps({"train_type": page, "config": config}).encode()
+
+    return asyncio.run(handler(Request()))
+
+
+def form_values(page, **options):
+    values = {**PLAN, "learning_rate": 1e-5, "memory_mode": "auto",
+              "pretrained_model_name_or_path": "unmounted/model.safetensors"}
+    if page == "anima-finetune":
+        values.update(qwen3="qwen", vae="vae", anima_text_encoder_cache_mode="off", anima_model_variant="2.9b",
+                      anima_precision_mode="mixed_bf16", anima_latent_cache_mode="memory", anima_checkpoint_mode="standard")
+    return {**values, **options}
+
+
+def write_plan(root, *, duplicate=False, image="a.png"):
+    root.mkdir(exist_ok=True)
+    Image.new("RGB", (128, 128)).save(root / "a.png")
+    rows = [
+        dict(cycle=c, pos=0 if duplicate else i, root="main", image=image, caption=f"synthetic caption {c} / {i}")
+        for c, count in enumerate((3, 2), 1) for i in range(count)
+    ]
+    data = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+    (root / "visits.jsonl").write_bytes(data)
+    manifest = dict(format="dts.visit_plan", version=1, source_variant="1024", roots={"main": "."},
+                    cycle_counts=[3, 2], visits="visits.jsonl", visits_sha256=sha256(data).hexdigest())
+    path = root / "plan.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path.as_posix()
+
+
+class VisitPlanEndpoints(unittest.TestCase):
+    def success(self, handler, page, raw):
+        result = request(handler, page, raw)
+        self.assertEqual(result.status, "success", result.message)
+        return result.data
+
+    def test_component_profiles_round_trip_and_keep_their_gpu_gate(self):
+        for page, preset in (
+            ("anima-finetune", "component-anima-finetune-muon.toml"),
+            ("sdxl-full", "component-sdxl-finetune-split-lr.toml"),
+        ):
+            with self.subTest(page=page), patch.object(api, "materialize_sidecars"):
+                raw = {**PLAN, **toml.load(ROOT / "config/presets" / preset)["data"], "memory_mode": "auto"}
+                if page == "anima-finetune":
+                    raw.update(anima_text_encoder_cache_mode="off", anima_latent_cache_mode="disk")
+                preview = self.success(api.preview_training_config, page, raw)
+                self.assertTrue(preview["runtime_ready"], preview["runtime_blockers"])
+                self.assertIn("parameter_policy_config", preview["effective_config"])
+                self.assertEqual(len(preview["sidecars"]), 1)
+                gui = self.success(api.rehydrate_training_config, page, json.loads(preview["bundle"]))["gui_state"]
+                restored = self.success(api.preview_training_config, page, gui)
+                self.assertEqual(restored["parameter_policy_preview"], preview["parameter_policy_preview"])
+                self.assertEqual(restored["effective_config"], preview["effective_config"])
+                multi_gpu = self.success(api.preview_training_config, page, dict(raw, gpu_ids=["0", "1"]))
+                self.assertFalse(multi_gpu["runtime_ready"])
+                self.assertTrue(multi_gpu["runtime_blockers"])
+
+    def test_unrelated_pages_reject_direct_and_nested_plan_injection(self):
+        for page in ("lora-master", "sdxl-lora", "flux-finetune", "anima-lora", "sd3-lora"):
+            for raw in (PLAN, {"ui_custom_params": '[training]\nvisit_plan_config = "unmounted.json"'}):
+                with self.subTest(page=page, config=raw):
+                    result = request(api.preview_training_config, page, raw)
+                    self.assertEqual(result.status, "fail")
+                    self.assertIn("Visit Plan", result.message)
+
+    def test_preview_export_rehydrate_and_launch_use_the_same_toml(self):
+        with TemporaryDirectory() as temp:
+            path = write_plan(Path(temp) / "计划 目录")
+            for page, backend in PAGES.items():
+                with self.subTest(page=page):
+                    raw = form_values(page, visit_plan_config=path, max_train_steps=2, cache_latents=True)
+                    with patch.object(api, "prepare_runtime_trainer") as stage, patch.object(
+                        api, "run_prepared_train", return_value=APIResponseSuccess(message="mock launch", data={}),
+                    ) as launch, patch.object(api, "_write_text_atomic") as write:
+                        preview = self.success(api.preview_training_config, page, raw)
+                        self.assertEqual(preview["train_type"], backend)
+                        report = preview["visit_plan"]
+                        self.assertIsNone(report["fingerprint"])
+                        self.assertIn("未检查", report["summary"])
+                        self.assertEqual(report["latent_cache"], "memory")
+                        exported = self.success(api.export_training_config, page, raw)
+                        self.assertIn("1 epoch", exported["toml"])
+                        self.assertEqual(exported["toml"], preview["toml"])
+                        self.assertEqual(exported["sidecars"], [])
+                        self.assertNotIn("synthetic caption", exported["bundle"])
+                        self.assertNotIn("visits.jsonl", exported["bundle"])
+                        for saved in (toml.loads(exported["toml"]), json.loads(exported["bundle"])):
+                            gui = self.success(api.rehydrate_training_config, page, saved)["gui_state"]
+                            self.assertEqual(gui["dataset_source"], "visit_plan")
+                            restored = self.success(api.preview_training_config, page, gui)
+                            self.assertEqual(restored["effective_config"], preview["effective_config"])
+                        stage.assert_not_called()
+                        write.assert_not_called()
+                        launch.assert_not_called()
+                        with patch.object(api.train_utils, "validate_model", return_value=(True, "")), patch(
+                            "os.path.exists", return_value=True,
+                        ), patch.object(api.train_utils, "inspect_data_dir", side_effect=AssertionError):
+                            self.success(api.create_toml_file, page, raw)
+                        stage.assert_called_once()
+                        write.assert_called_once()
+                        launch.assert_called_once()
+                        self.assertEqual(launch.call_args.args[:2], (write.call_args.args[0], preview["trainer"]))
+                        self.assertEqual(toml.loads(write.call_args.args[1]), preview["effective_config"])
+
+    def test_preflight_is_independent_and_respects_bucket_and_step_boundaries(self):
+        with TemporaryDirectory() as temp, patch.object(api, "run_prepared_train") as launch, patch.object(
+            api, "prepare_runtime_trainer",
+        ) as stage, patch.object(api, "materialize_sidecars") as materialize:
+            root = Path(temp)
+            for page in PAGES:
+                with self.subTest(page=page):
+                    raw = form_values(page, visit_plan_config=write_plan(root), gpu_ids=["0", "1"],
+                                      gradient_accumulation_steps=2, max_train_steps=1)
+                    report = self.success(api.preflight_visit_plan, page, raw)["visit_plan"]
+                    self.assertEqual(report["cycle_counts"], [3, 2])
+                    self.assertEqual(report["source_variant"], "1024")
+                    self.assertTrue(report["fingerprint"])
+                    self.assertEqual(report["budget"]["optimizer_steps"], 1)
+                    self.assertEqual(report["budget"]["full_optimizer_steps"], 2)
+                    self.assertEqual(report["budget"]["scheduled_visits"], 3)
+                    self.assertEqual(report["budget"]["remaining_visits"], 2)
+                    self.assertEqual(report["budget"]["placeholders"], 1)
+                    self.assertIn("提前结束", report["summary"])
+                    self.assertNotIn("synthetic caption", json.dumps(report))
+                    for error, flags in (
+                        ("duplicate", {"duplicate": True}), ("(1, 0)", {"image": "../a.png"}),
+                        ("(1, 0)", {"image": "missing.png"}), ("visits_sha256", {}),
+                    ):
+                        write_plan(root, **flags)
+                        if not flags:
+                            path = root / "visits.jsonl"
+                            path.write_bytes(path.read_bytes().replace(b"synthetic", b"tampered"))
+                        result = request(api.preflight_visit_plan, page, raw)
+                        self.assertEqual(result.status, "fail")
+                        self.assertIn(error, result.message)
+                        self.assertEqual(result.data["stage"], "visit-plan-preflight")
+            launch.assert_not_called()
+            stage.assert_not_called()
+            materialize.assert_not_called()
+
+    def test_unmounted_preview_and_explicit_conflicts(self):
+        for page in PAGES:
+            report = self.success(api.preview_training_config, page, form_values(page))["visit_plan"]
+            self.assertFalse(report["checked"])
+            self.assertEqual(set(report["token_lengths"].values()), {225 if page == "sdxl-full" else 512})
+            for conflict, field in (
+                ({"caption_mode": "multi"}, "caption_mode"),
+                ({"ui_custom_params": "cache_text_encoder_outputs_to_disk=true"}, "cache_text_encoder_outputs_to_disk"),
+                ({"ui_custom_params": "max_train_epochs=2"}, "max_train_epochs"),
+                ({"cache_latents": True, "random_crop": True}, "random_crop"),
+            ):
+                with self.subTest(page=page, field=field):
+                    result = request(api.preview_training_config, page, form_values(page, **conflict))
+                    self.assertEqual(result.status, "fail")
+                    self.assertIn(field, result.message)
+
+
+@unittest.skipUnless(LAYOUT.exists() and shutil.which("node"), "requires the pinned frontend and Node")
+class VisitPlanForms(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        app = (ASSETS / "app.547295de.js").read_text(encoding="utf-8")
+        layout = patch_training_layout_js(LAYOUT.read_text(encoding="utf-8"))
+        # The shipped VuePress app embeds a standalone Schemastery instance.
+        core = app[app.index("y4=Object.defineProperty,pt="):app.index(",B4=Object.defineProperty,Et=")]
+        update = layout[layout.index("function UpdateSchema("):layout.index("class SchemaManager")]
+        helpers = layout[layout.index("const __visitPending="):layout.index(",__isComponentMode=()=>")]
+        cls.prelude = "var " + core + ";const Schema=Rs,ref=value=>({value});\n" + update + "\n" + helpers + ";\n"
+        asyncio.run(api.legacy_api.load_schemas())
+        cls.schemas = {s["name"]: s["schema"] for s in api.legacy_api.avaliable_schemas}
+
+    def exercise(self, page, program):
+        js = self.prelude + f"const t={json.dumps(page)},SHARED_SCHEMAS={self.schemas['shared']};\n"
+        js += f"const n=ref({self.schemas[page]});\n" + program
+        proc = subprocess.run(["node", "-"], input=js, encoding="utf-8", capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+        return json.loads(proc.stdout)
+
+    def test_real_pages_switch_and_round_trip(self):
+        for page in PAGES:
+            with self.subTest(page=page):
+                self.assertIn(page, {route.train_type for route in VIRTUAL_TRAINING_PAGES})
+                initial, plan, restored = self.exercise(page, """
+                    const raw=n.value({train_data_dir:"images",caption_mode:"multi",shuffle_caption:true});
+                    const selected={...raw,dataset_source:"visit_plan",visit_plan_config:"unmounted/plan.json"};
+                    const plan=__visitForm(n.value(selected));
+                    const restored=__visitForm(n.value({...selected,dataset_source:"standard"}));
+                    console.log(JSON.stringify([raw,plan,restored]));
+                """)
+                for field in ("train_data_dir", "caption_mode", "shuffle_caption"):
+                    self.assertNotIn(field, plan)
+                    self.assertEqual(initial[field], restored[field])
+                self.assertNotIn("visit_plan_config", restored)
+                self.assertEqual(plan["dataset_source"], "visit_plan")
+                if page == "anima-finetune":
+                    self.assertEqual(plan["anima_text_encoder_cache_mode"], "disk")
+                    self.assertEqual(request(api.preview_training_config, page, plan).status, "fail")
+                    plan.update(anima_model_variant="2.9b", anima_text_encoder_cache_mode="off")
+                else:
+                    self.assertEqual(plan["max_token_length"], 225)
+                result = request(api.export_training_config, page, plan)
+                self.assertEqual(result.status, "success", result.message)
+                effective = toml.loads(result.data["toml"])
+                gui = request(api.rehydrate_training_config, page, effective).data["gui_state"]
+                reloaded = self.exercise(page, f"console.log(JSON.stringify(__visitForm(n.value({json.dumps(gui)}))));")
+                again = request(api.preview_training_config, page, reloaded)
+                self.assertEqual(again.status, "success", again.message)
+                self.assertEqual(again.data["effective_config"], effective)
+
+    def test_explicit_preflight_button_only_posts_preview_and_discards_stale_results(self):
+        result = self.exercise("sdxl-full", """
+            const requests=[],__previewGeneration=ref(1),ElMessage={success(){},error(m){throw Error(m)}};
+            const T=()=>n.value({dataset_source:"visit_plan",visit_plan_config:"plan.json"});
+            const post=async(url,body)=>{
+                requests.push(url);
+                return {ok:true,json:async()=>({status:"success",data:{toml:"config",visit_plan:{summary:"checked"}}})};
+            };
+            (async()=>{
+                await __checkVisitPlan();
+                const current=__visitPreview.value;
+                const pending=__checkVisitPlan();
+                ++__previewGeneration.value;
+                await pending;
+                console.log(JSON.stringify([requests,current,__visitPreview.value,__visitPending.value]));
+            })();
+        """)
+        self.assertEqual(result, [["/api/training/visit-plan/preflight"] * 2, "# checked\n\nconfig", None, False])

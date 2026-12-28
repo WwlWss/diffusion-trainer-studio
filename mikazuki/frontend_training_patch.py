@@ -10,6 +10,51 @@ import mikazuki.training_pages as training_pages
 from mikazuki.optimizer_profiles import list_optimizer_capabilities
 
 _LAYOUT_ASSET = "layout.96d49288.js"
+
+# Schemastery keeps previously edited fields from hidden union branches.
+# Prepare a separate request copy so switching back restores the original
+# settings. Imported TOML and custom parameters go through host validation.
+_VISIT_PLAN_UI = r"""
+const __visitPending=ref(false), __visitPreview=ref(null);
+const __visitForm=(raw)=>{
+    if(!raw || (t!=="anima-finetune" && t!=="sdxl-full")) return raw;
+    const config={...raw};
+    if(config.dataset_source==="visit_plan"){
+        for(const field of [
+            "train_data_dir","reg_data_dir","in_json","dataset_config","prior_loss_weight",
+            "caption_mode","caption_extension","caption_separator","secondary_separator",
+            "shuffle_caption","keep_tokens","keep_tokens_separator","enable_wildcard",
+            "caption_prefix","caption_suffix","token_warmup_min","token_warmup_step",
+            "caption_dropout_rate","caption_dropout_every_n_epochs","caption_tag_dropout_rate"
+        ]) delete config[field];
+        for(const field of Object.keys(config)){
+            if(field.startsWith("multi_caption_") && field!=="multi_caption_config") delete config[field];
+        }
+    }else if(config.dataset_source==="standard"){
+        delete config.visit_plan_config;
+    }
+    return config;
+};
+const __checkVisitPlan=async()=>{
+    if(__visitPending.value) return;
+    const generation=__previewGeneration.value;
+    __visitPending.value=true;
+    __visitPreview.value=null;
+    try{
+        const result=await __requestEffective(T(),"/api/training/visit-plan/preflight");
+        if(generation!==__previewGeneration.value) return;
+        __visitPreview.value=result.toml;
+        ElMessage.success("预检完成，请查看预览中的展示数和训练预算。未启动训练。");
+    }catch(error){
+        if(generation!==__previewGeneration.value) return;
+        const message=error.message||String(error);
+        __visitPreview.value="# Visit Plan 预检失败\n# "+message;
+        ElMessage.error(message);
+    }finally{
+        __visitPending.value=false;
+    }
+};
+"""
 _ELIGIBILITY_OPTIMIZER_TYPES_JS = json.dumps(
     [
         capability.name.casefold()
@@ -239,12 +284,49 @@ def patch_training_layout_js(content: str) -> str:
         '["Component runtime is not ready."]);if(__admission.value)d.value=[]}else',
         "show pending consent separately from config errors",
     )
+    content = _replace_once(
+        content,
+        'const __trainingRequest=async(endpoint,raw,experimentalAck)=>{let body={train_type:t,config:raw};',
+        _VISIT_PLAN_UI +
+        'const __trainingRequest=async(endpoint,raw,experimentalAck)=>{'
+        'let body={train_type:t,config:endpoint==="/api/training/rehydrate"?raw:__visitForm(raw)};',
+        "send only the active dataset branch",
+    )
+    content = _replace_once(
+        content,
+        'let D=await __trainingRequest(endpoint,raw);return D.data||{}',
+        'let D=await __trainingRequest(endpoint,raw);'
+        'if(endpoint!=="/api/training/export"&&D.data?.visit_plan?.summary)'
+        'D.data.toml="# "+D.data.visit_plan.summary.split("\\n").join("\\n# ")+"\\n\\n"+D.data.toml;'
+        'return D.data||{}',
+        "include visit budget in preview only",
+    )
+    content = _replace_once(
+        content,
+        '__refreshPreview=()=>{clearTimeout(__previewTimer.value);',
+        '__refreshPreview=()=>{__visitPreview.value=null;clearTimeout(__previewTimer.value);',
+        "discard stale visit preflight on edit",
+    )
+    content = _replace_once(
+        content,
+        'x=()=>__effectiveToml.value,L=computed(()=>x())',
+        'x=()=>__visitPreview.value??__effectiveToml.value,L=computed(()=>x())',
+        "retain explicit preflight until the next change",
+    )
     # Keep exactly one Vue block in both v-if branches. A plain VNode paired
     # with a block comment corrupts the parent's dynamicChildren on a toggle.
     start_row = (
         'createVNode(U,{gutter:10,style:{margin:"0px 20px 10px 20px"}},{default:withCtx(()=>['
         'createVNode(k,{span:12,style:{"padding-left":"0"}},{default:withCtx(()=>['
         'createVNode(g,{plain:"",class:"max-btn color-btn",type:"primary",'
+    )
+    preflight = (
+        '(t==="sdxl-full"||t==="anima-finetune")&&a.value&&a.value.dataset_source==="visit_plan"'
+        '?(openBlock(),createBlock(g,{key:"visit-plan-preflight",plain:"",'
+        'style:{margin:"0 20px 10px",width:"calc(100% - 40px)"},'
+        'disabled:__visitPending.value,loading:__visitPending.value,onClick:__checkVisitPlan},'
+        '{default:withCtx(()=>[createTextVNode("预检 Visit Plan（不启动训练）")]),_:1},8,["disabled","loading"]))'
+        ':createCommentVNode("",!0),'
     )
     reproducible = (
         '__sd3Mode.value'
@@ -270,7 +352,7 @@ def patch_training_layout_js(content: str) -> str:
     content = _replace_once(
         content,
         start_row + 'onClick:O}',
-        reproducible + consent + start_row +
+        preflight + reproducible + consent + start_row +
         'disabled:__startPending.value||__policyBootstrapPending.value||__isComponentMode()&&!__runtimeReady.value&&'
         '!(__admission.value&&__admission.value.status=="ack_required"&&__admission.value.requires_experimental_ack===!0&&__experimentalFullBf16Ack.value===!0),onClick:O}',
         "start pending disable",

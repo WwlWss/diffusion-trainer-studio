@@ -101,12 +101,34 @@
 
 
 
+    // Keep the old directory/config controls in the fallback branch. In
+    // particular, their train_data_dir default must never enter a plan.
+    const folderFields = () => ({
+        train_data_dir: Schema.string().role("filepicker", { type: "folder", internal: "train-dir" }).default("./train/aki").description("训练数据集路径"),
+        reg_data_dir: Schema.string().role("filepicker", { type: "folder", internal: "train-dir" }).description("正则化数据集路径。默认留空，不使用正则化图像"),
+        prior_loss_weight: Schema.number().step(0.1).default(1.0).description("正则化 - 先验损失权重"),
+    });
     let data = {
+        FOLDER_FIELDS: folderFields,
+        FULL_DATASET_SOURCE: (standardFields) => Schema.intersect([
+            Schema.object({
+                dataset_source: Schema.union(["standard", "visit_plan"]).default("standard").description("Standard 使用目录或 dataset_config。Visit Plan（逐次展示计划）由本地清单指定每次展示的图片与文本。"),
+            }).description("数据集来源"),
+            Schema.union([
+                Schema.object({
+                    dataset_source: Schema.const("visit_plan").required(),
+                    visit_plan_config: Schema.string().role("filepicker", { type: "file" }).description("选择本地 plan.json。使用计划原文，不额外抽选、丢词或重复。1 epoch 遍历全部轮次一次。请关闭文本编码缓存，Anima 的 Qwen3 缓存须从 Disk 改为 Off。"),
+                }),
+                Schema.object(standardFields),
+            ]),
+        ]),
+        WITHOUT_VISIT_PLAN: (settings) => Schema.union([
+            Schema.object({ dataset_source: Schema.const("visit_plan").required() }),
+            settings,
+        ]),
         RAW: {
             DATASET_SETTINGS: {
-                train_data_dir: Schema.string().role('filepicker', { type: "folder", internal: "train-dir" }).default("./train/aki").description("训练数据集路径"),
-                reg_data_dir: Schema.string().role('filepicker', { type: "folder", internal: "train-dir" }).description("正则化数据集路径。默认留空，不使用正则化图像"),
-                prior_loss_weight: Schema.number().step(0.1).default(1.0).description("正则化 - 先验损失权重"),
+                ...folderFields(),
                 resolution: Schema.string().default("512,512").description("训练图片分辨率，宽x高。支持非正方形，但必须是 64 倍数。"),
                 enable_bucket: Schema.boolean().default(true).description("启用 arb 桶以允许非固定宽高比的图片"),
                 min_bucket_reso: Schema.number().default(256).description("arb 桶最小分辨率"),
