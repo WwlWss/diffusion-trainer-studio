@@ -170,9 +170,21 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         lengths = {"Qwen3": config.get("qwen3_max_token_length", 512), "T5": config.get("t5_max_token_length", 512)}
         tokenizer = f"Qwen3 {lengths['Qwen3']} / T5 {lengths['T5']}"
     latent = "disk" if config.get("cache_latents_to_disk") else "memory" if config.get("cache_latents") else "off"
+    cache_dir = None
+    cache_summary = f"VAE latent 缓存 {latent}"
+    if latent != "off":
+        cache_summary += " · 仅缓存本次预算内剩余训练步用到的图像"
+    if latent == "disk":
+        # Display the parent without resolving or creating an unmounted path.
+        cache_dir = config.get("visit_latent_cache_dir") or (
+            Path(config.get("output_dir") or ".") / ".visit-latents"
+        ).as_posix()
+        cache_summary += f"\n缓存目录 {cache_dir} · 训练时检查兼容性，通过后复用"
     values = {
         "train_type": prepared.train_type, "visit_plan_config": config["visit_plan_config"],
         "token_lengths": lengths, "text_encoder_cache": "off", "latent_cache": latent,
+        "latent_cache_scope": "remaining_windows" if latent != "off" else None,
+        "visit_latent_cache_dir": cache_dir,
         "train_batch_size": config.get("train_batch_size", 1), "world_size": len(prepared.gpu_ids or []) or 1,
         "gradient_accumulation_steps": config.get("gradient_accumulation_steps", 1),
         "max_train_steps": config.get("max_train_steps"), "checked": inspection is not None,
@@ -196,7 +208,7 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         f"Visit Plan · {prepared.train_type} · 使用计划原文，不额外抽选、丢词或重复",
         f"计划指纹 {values['fingerprint'] or '未检查'}",
         f"源图版本 {values['source_variant'] or '未检查'} · 展示数 {cycles}",
-        f"分词长度 {tokenizer} · 文本缓存 off · VAE latent 缓存 {latent}",
+        f"分词长度 {tokenizer} · 文本缓存 off · {cache_summary}",
         f"1 epoch 包含全部轮次 · {limit} · 每卡 batch {values['train_batch_size']} × "
         f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}",
         budget_text,

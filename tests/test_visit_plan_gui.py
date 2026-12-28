@@ -12,6 +12,11 @@ from mikazuki.training_validation import validate_prepared_config
 MANIFEST = "计划 目录/plan.json"
 PLAN = {"dataset_source": "visit_plan", "visit_plan_config": MANIFEST}
 PAGES = {"sdxl-full": "sdxl-finetune", "anima-finetune": "anima-finetune"}
+WINDOWS_CACHE = r"D:\图像 缓存\Visit Plan"
+
+
+def disk_mode(page):
+    return {"anima_latent_cache_mode": "disk"} if page == "anima-finetune" else {"cache_latents_to_disk": True}
 
 
 def prepare(page, **values):
@@ -23,6 +28,63 @@ def prepare(page, **values):
 
 
 class VisitPlanConfigTests(unittest.TestCase):
+    def test_disk_cache_round_trip_and_sparse_cli_defaults(self):
+        for page in PAGES:
+            with self.subTest(page=page):
+                blank = prepare(page, visit_latent_cache_dir="", **disk_mode(page))
+                self.assertNotIn("visit_latent_cache_dir", blank.config)
+                compiled = prepare(page, visit_latent_cache_dir=WINDOWS_CACHE, **disk_mode(page))
+                self.assertEqual(compiled.config["visit_latent_cache_dir"], WINDOWS_CACHE.replace("\\", "/"))
+                self.assertIs(compiled.config["cache_latents_to_disk"], True)
+                self.assertNotIn("anima_latent_cache_mode", compiled.config)
+                cli = dict(visit_plan_config=MANIFEST, cache_latents_to_disk=True, visit_latent_cache_dir=WINDOWS_CACHE)
+                gui = rehydrate_trainer_config(cli, page)
+                for key, value in disk_mode(page).items():
+                    self.assertEqual(gui[key], value)
+                self.assertEqual(prepare(page, **gui).config["visit_latent_cache_dir"],
+                                 compiled.config["visit_latent_cache_dir"])
+                for enabled in (False, True):
+                    raw = {"visit_plan_config": MANIFEST}
+                    if enabled:
+                        raw["cache_latents"] = True
+                    gui = rehydrate_trainer_config(raw, page)
+                    if page == "sdxl-full":
+                        self.assertIs(gui["cache_latents_to_disk"], False)
+                        self.assertIs(gui["cache_latents"], enabled)
+                    else:
+                        self.assertEqual(gui["anima_latent_cache_mode"], "memory" if enabled else "off")
+
+    def test_cache_directory_requires_a_plan_and_disk_and_cannot_be_injected(self):
+        directory = {"visit_latent_cache_dir": WINDOWS_CACHE}
+        for page in PAGES:
+            for conflict in (
+                directory, dict(directory, cache_latents=True),
+                dict(directory, cache_latents_to_disk="true"),
+                dict(directory, cache_latents_to_disk=True, ui_custom_params="cache_latents_to_disk=false"),
+                {"ui_custom_params": toml.dumps(directory), "cache_latents_to_disk": True},
+                {"__ui_custom_overrides": directory, "cache_latents_to_disk": True},
+                {"ui_custom_params": "[training]\n" + toml.dumps(directory)},
+                *({"cache_latents_to_disk": True, "visit_latent_cache_dir": value}
+                  for value in (" ", "bad\x00dir", 0, False, [])),
+            ):
+                with self.subTest(page=page, conflict=conflict):
+                    with self.assertRaisesRegex(ValueError, "visit_latent_cache_dir|training"):
+                        prepare(page, **conflict)
+                    with self.assertRaisesRegex(ValueError, "visit_latent_cache_dir|training"):
+                        rehydrate_trainer_config({"visit_plan_config": MANIFEST, **conflict}, page)
+            with self.assertRaisesRegex(ValueError, "visit_latent_cache_dir"):
+                prepare(page, dataset_source="standard", cache_latents_to_disk=True, **directory)
+            with self.assertRaisesRegex(ValueError, "visit_latent_cache_dir"):
+                rehydrate_trainer_config(dict(directory, cache_latents_to_disk=True), page)
+            with self.assertRaisesRegex(ValueError, "cache_latents_to_disk"):
+                rehydrate_trainer_config(dict(directory, visit_plan_config=MANIFEST,
+                                               ui_custom_params="cache_latents_to_disk=true"), page)
+        with self.assertRaisesRegex(ValueError, "visit_latent_cache_dir"):
+            prepare("anima-finetune", anima_latent_cache_mode="memory", cache_latents_to_disk=True, **directory)
+        with self.assertRaisesRegex(ValueError, "cache_latents_to_disk"):
+            rehydrate_trainer_config(dict(directory, visit_plan_config=MANIFEST, anima_latent_cache_mode="disk"),
+                                     "anima-finetune")
+
     def test_paths_and_source_switch(self):
         for page, backend in PAGES.items():
             with self.subTest(page=page):

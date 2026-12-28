@@ -1262,7 +1262,10 @@ class BaseDataset(torch.utils.data.Dataset):
                 self.prior_loss_weight if image_info.is_reg else 1.0
             )  # in case of fine tuning, is_reg is always False
 
-            flipped = subset.flip_aug and random.random() < 0.5  # not flipped or flipped with 50% chance
+            # A cached SDXL Visit Plan binds the choice to the scheduled visit.
+            flipped = getattr(image_info, "visit_flip", None)
+            if flipped is None:
+                flipped = subset.flip_aug and random.random() < 0.5
 
             # image/latentsを処理する
             if image_info.latents is not None:  # cache_latents=Trueの場合
@@ -2599,13 +2602,22 @@ def cache_batch_latents(
     img_tensors = torch.stack(images, dim=0)
     img_tensors = img_tensors.to(device=vae.device, dtype=vae.dtype)
 
+    # Visit Plan uses one posterior RNG stream per asset in memory and on disk.
+    # Flip consumes the next draw of the same stream. Ordinary datasets keep
+    # the native sampler and training RNG.
+    sample_kwargs = {}
+    if hasattr(image_infos[0], "visit_latent_seed"):
+        sample_kwargs["generator"] = [
+            torch.Generator(device=vae.device).manual_seed(info.visit_latent_seed) for info in image_infos
+        ]
+
     with torch.no_grad():
-        latents = vae.encode(img_tensors).latent_dist.sample().to("cpu")
+        latents = vae.encode(img_tensors).latent_dist.sample(**sample_kwargs).to("cpu")
 
     if flip_aug:
         img_tensors = torch.flip(img_tensors, dims=[3])
         with torch.no_grad():
-            flipped_latents = vae.encode(img_tensors).latent_dist.sample().to("cpu")
+            flipped_latents = vae.encode(img_tensors).latent_dist.sample(**sample_kwargs).to("cpu")
     else:
         flipped_latents = [None] * len(latents)
 
@@ -3643,6 +3655,7 @@ def get_sanitized_config_or_none(args: argparse.Namespace):
         "vae",
         "tokenizer_cache_dir",
         "visit_plan_config",
+        "visit_latent_cache_dir",
         "train_data_dir",
         "conditioning_data_dir",
         "reg_data_dir",
@@ -3685,6 +3698,7 @@ def verify_command_line_training_args(args: argparse.Namespace):
         "vae",
         "tokenizer_cache_dir",
         "visit_plan_config",
+        "visit_latent_cache_dir",
         "train_data_dir",
         "conditioning_data_dir",
         "reg_data_dir",
@@ -3754,7 +3768,9 @@ def verify_training_args(
     )
     # TOML can inject arbitrary keys even when a trainer lacks the CLI option.
     if not visit_plan_runtime_enabled and (
-        getattr(args, "visit_plan_config", None) is not None or getattr(args, "dataset_source", None) == "visit_plan"
+        getattr(args, "visit_plan_config", None) is not None
+        or getattr(args, "visit_latent_cache_dir", None) is not None
+        or getattr(args, "dataset_source", None) == "visit_plan"
     ):
         raise ValueError("This trainer does not support visit_plan_config. Use SDXL full fine-tuning or Anima full fine-tuning.")
 
@@ -4110,7 +4126,8 @@ def read_config_from_file(args: argparse.Namespace, parser: argparse.ArgumentPar
             ignore_nesting_dict[key] = value
 
     if not hasattr(args, "visit_plan_config") and (
-        "visit_plan_config" in ignore_nesting_dict or ignore_nesting_dict.get("dataset_source") == "visit_plan"
+        "visit_plan_config" in ignore_nesting_dict or "visit_latent_cache_dir" in ignore_nesting_dict
+        or ignore_nesting_dict.get("dataset_source") == "visit_plan"
     ):
         raise ValueError("This trainer does not support visit_plan_config. Use stable SDXL or Anima full fine-tuning.")
 

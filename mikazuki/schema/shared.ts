@@ -126,6 +126,16 @@
             Schema.object({ dataset_source: Schema.const("visit_plan").required() }),
             settings,
         ]),
+        // Both pages default to disk. The pinned frontend can render a union
+        // before that default exists in raw form state, so guard non-disk first.
+        VISIT_LATENT_CACHE: (field, ...nonDiskModes) => Schema.union([
+            ...nonDiskModes.map(value => Schema.object({ [field]: Schema.const(value).required() })),
+            Schema.object({
+                dataset_source: Schema.const("visit_plan").required(),
+                visit_latent_cache_dir: Schema.string().role("filepicker", { type: "folder" }).description("可选的 Visit Plan 图像缓存目录。留空使用 output_dir/.visit-latents。只缓存剩余训练步用到的 VAE latent，兼容性检查通过后可跨任务复用。文本编码输出不缓存。"),
+            }),
+            Schema.object({}),
+        ]),
         RAW: {
             DATASET_SETTINGS: {
                 ...folderFields(),

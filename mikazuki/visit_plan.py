@@ -37,6 +37,15 @@ def _active(value):
 def validate_config(config: dict, train_type: str) -> None:
     """Shared validation *after* custom args and GUI normalization. No path access."""
     path = config.get("visit_plan_config")
+    cache_dir = config.get("visit_latent_cache_dir")
+    if cache_dir is not None:
+        _require(isinstance(cache_dir, str) and cache_dir.strip() and "\0" not in cache_dir,
+                 "visit_latent_cache_dir 需要填写有效目录路径或删除此字段")
+        _require(path, "visit_latent_cache_dir 仅适用于 visit_plan_config")
+        mode = config.get("anima_latent_cache_mode") if train_type == "anima-finetune" else None
+        disk = config.get("cache_latents_to_disk")
+        _require((disk is True and mode in (None, "", "disk")) or (disk is None and mode == "disk"),
+                 "visit_latent_cache_dir 需要磁盘缓存，请开启 cache_latents_to_disk 或删除目录设置")
     if path is None and config.get("dataset_source") != "visit_plan":
         return
     _require(train_type in BACKENDS, f"{train_type} 暂不支持，需使用 Anima 或 SDXL 全参微调")
@@ -343,6 +352,41 @@ def _positive(config, key, default=1):
 
 class VisitSchedule:
     """One deterministic global list of same-shape batches. No distributed resampling."""
+
+    @staticmethod
+    def _legacy_resume(config):
+        # Old capped checkpoints signed *all* assets. This hint selects the
+        # algorithm only. VisitRuntime still checks the whole snapshot.
+        if not config.get("resume"):
+            return False
+        progress = Path(config["resume"]) / "dts_visit_progress.json"
+        if not progress.is_file():
+            return False
+        state = json.loads(progress.read_text(encoding="utf-8"))
+        schedule = state.get("schedule") if isinstance(state, dict) else None
+        return isinstance(schedule, dict) and "inputs_scope" not in schedule
+
+    @staticmethod
+    def _read_image(path, sources, verify_pixels):
+        from PIL import Image
+
+        digest = sha256()
+        with path.open("rb") as f:
+            with Image.open(f) as img:
+                size = img.size
+                img.verify()
+            if verify_pixels:
+                # JPEG verify() is a no-op for truncated pixel data.
+                f.seek(0)
+                with Image.open(f) as img:
+                    img.load()
+            f.seek(0)
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+                if sources is not None:
+                    sources.update(block)
+        return size, digest.digest()
+
     def __init__(self, plan, config, backend, *, world_size=1, verify_pixels=False):
         from PIL import Image
 
@@ -358,6 +402,16 @@ class VisitSchedule:
         self.starts = array("Q", [0])
         self.cycle_ends = []
         self.sizes = array("I")
+        # One-based IDs let zero mark assets outside a truncated schedule.
+        self._image_ids = array("I")
+        self._digests = bytearray()
+        capped = config.get("max_train_steps") not in (None, "") and not self._legacy_resume(config)
+        defer = capped and not verify_pixels
+        headers = None
+        if defer and config.get("cache_latents_to_disk"):
+            from .visit_latent_cache import cache_root
+            from .visit_plan_index import HeaderIndex
+            headers = HeaderIndex(cache_root(config), plan)
         sources = sha256()
         assets = {}
         offset = 0
@@ -367,28 +421,27 @@ class VisitSchedule:
                 v = plan[index]
                 key = (v.root, v.image)
                 try:
-                    size = assets.get(key)
-                    if size is None:
+                    first = assets.get(key)
+                    if first is None:
                         path = plan.locate(v)
-                        with path.open("rb") as f:
-                            with Image.open(f) as img:
+                        if not defer:
+                            size, digest = self._read_image(path, sources, verify_pixels)
+                            self._digests.extend(digest)
+                        elif headers is not None:
+                            size = headers.size(len(assets), path)
+                        else:
+                            with Image.open(path) as img:
                                 size = img.size
-                                img.verify()
-                            if verify_pixels:
-                                # JPEG verify() is a no-op for truncated pixel data.
-                                # Decode once per distinct asset in explicit preflight.
-                                # Training already decodes via the native cache/loader.
-                                f.seek(0)
-                                with Image.open(f) as img:
-                                    img.load()
-                            f.seek(0)
-                            for block in iter(lambda: f.read(1 << 20), b""):
-                                sources.update(block)
-                        assets[key] = size
+                        asset = len(assets) + 1
+                        assets[key] = index
+                    else:
+                        size = tuple(self.sizes[2*first:2*first+2])
+                        asset = self._image_ids[first]
                     target, _ = self.buckets.select(*size)
                 except Exception as exc:
                     raise ValueError(f"Visit Plan {v.id}: cannot inspect image: {exc}") from exc
                 self.sizes.extend(size)
+                self._image_ids.append(asset)
                 bins[target].append(index)
             # Compact bucket slices, with a single seeded permutation per cycle.
             keys = sorted(bins)
@@ -401,7 +454,7 @@ class VisitSchedule:
             offset += n
             self.cycle_ends.append(len(self))
         self.assets = len(assets)
-        self.inputs_digest = sources.hexdigest()
+        del assets
         self.ends = array("Q")
         start = 0
         for last in self.cycle_ends:
@@ -410,6 +463,12 @@ class VisitSchedule:
         self.steps = _positive(config, "max_train_steps", len(self.ends))
         _require(self.steps <= len(self.ends), f"max_train_steps exceeds one plan ({len(self.ends)}); replay is disabled")
         self.stop = self.ends[self.steps - 1]
+        truncated = capped and self.stop < len(self)
+        if defer or truncated:
+            sources = self._scheduled_sources(defer, truncated)
+        if headers is not None:
+            headers.save()
+        self.inputs_digest = sources.hexdigest()
         self.details = dict(algorithm=ALGORITHM, backend=backend, seed=self.seed, batch=self.batch,
                             world_size=world_size, gradient_accumulation_steps=self.accumulation, max_train_steps=self.steps,
                             buckets=vars(self.buckets), source_variant=plan.source_variant, inputs_sha256=self.inputs_digest,
@@ -418,7 +477,58 @@ class VisitSchedule:
                             settings={k: config.get(k) for k in ("flip_aug", "color_aug", "random_crop", "alpha_mask",
                                        "train_qwen3_text_encoder", "train_text_encoder", "train_text_encoder1", "train_text_encoder2",
                                        "resize_interpolation", "max_token_length", "t5_max_token_length", "qwen3_max_token_length")})
+        if truncated:
+            self.details["inputs_scope"] = "scheduled-v1"
         self.fingerprint = fingerprint(self.details)
+
+    def _scheduled_sources(self, defer, truncated):
+        # A cap equal to the full budget must still produce the old fingerprint:
+        # raw bytes concatenated in manifest order. For a true prefix, sign each
+        # distinct scheduled digest in first-use order across *all* ranks.
+        sources = sha256()
+        slots = array("I", [0]) * (self.assets + 1)
+        for pos in range(self.starts[self.stop]):
+            index = self.order[pos] if truncated else pos
+            asset = self._image_ids[index]
+            if slots[asset]:
+                continue
+            if defer:
+                visit = self.plan[index]
+                try:
+                    size, digest = self._read_image(self.plan.locate(visit), None if truncated else sources, False)
+                    _require(size == tuple(self.sizes[2*index:2*index+2]), "image dimensions changed during indexing")
+                except Exception as exc:
+                    raise ValueError(f"Visit Plan {visit.id}: cannot inspect image: {exc}") from exc
+                self._digests.extend(digest)
+                slots[asset] = len(self._digests) // 32
+            else:
+                # Explicit preflight already verified and hashed every image.
+                digest = self._digests[(asset-1)*32:asset*32]
+                slots[asset] = asset
+            if truncated:
+                sources.update(digest)
+        if defer:
+            self._image_ids = array("I", (slots[i] for i in self._image_ids))
+        return sources
+
+    def image_digest(self, index):
+        """SHA-256 of the image bytes, shared by visits to the same asset."""
+        if not 0 <= index < len(self._image_ids):
+            raise IndexError(index)
+        end = self._image_ids[index] * 32
+        _require(end, "image outside the scheduled budget")
+        return self._digests[end-32:end].hex()
+
+    def warm_indices(self, next_batch):
+        """One entry per remaining image in global order, including DDP tails."""
+        _require(0 <= next_batch <= self.stop, "invalid latent cache cursor")
+        seen = bytearray(self.assets + 1)
+        for pos in range(self.starts[next_batch], self.starts[self.stop]):
+            index = self.order[pos]
+            slot = self._image_ids[index]
+            if not seen[slot]:
+                seen[slot] = 1
+                yield index
 
     def __len__(self):
         return len(self.starts) - 1

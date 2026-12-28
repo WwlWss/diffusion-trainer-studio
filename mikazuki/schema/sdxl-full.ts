@@ -124,6 +124,7 @@ Schema.intersect([
         cache_text_encoder_outputs_to_disk: Schema.boolean().default(false).description("TE outputs 写盘；启用会隐含 TE output cache"),
         highvram: Schema.boolean().default(false).description("高显存加载路径"),
     }).description("精度、Attention 与缓存"),
+    SHARED_SCHEMAS.VISIT_LATENT_CACHE("cache_latents_to_disk", false),
 
     Schema.intersect([
         Schema.object({

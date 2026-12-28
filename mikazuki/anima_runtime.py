@@ -70,7 +70,7 @@ def _cache_key(features: tuple[str, ...]) -> str:
     digest.update(Path(__file__).read_bytes())
     if _FEATURE_VISIT in features:
         digest.update(Path(visit_patch.__file__).read_bytes())
-        for name in ("visit_plan.py", "visit_plan_runtime.py"):
+        for name in ("visit_plan.py", "visit_plan_runtime.py", "visit_plan_index.py", "visit_latent_cache.py"):
             digest.update(Path(__file__).with_name(name).read_bytes())
     if _FEATURE_QWEN in features:
         digest.update(Path(qwen_patch.__file__).read_bytes())

@@ -115,7 +115,9 @@ def train(args):
     if "experimental_full_bf16_ack" in vars(args):
         raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
     visit_requested = (
-        getattr(args, "visit_plan_config", None) is not None or getattr(args, "dataset_source", None) == "visit_plan"
+        getattr(args, "visit_plan_config", None) is not None
+        or getattr(args, "visit_latent_cache_dir", None) is not None
+        or getattr(args, "dataset_source", None) == "visit_plan"
     )
     if not visit_requested and getattr(args, "max_train_steps", None) is None:
         args.max_train_steps = 1600
@@ -1142,6 +1144,10 @@ def setup_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--visit_plan_config", help="DTS Visit Plan JSON manifest. One epoch traverses all plan cycles once."
     )
+    parser.add_argument(
+        "--visit_latent_cache_dir",
+        help="Shared Visit Plan latent cache directory. Requires --visit_plan_config and --cache_latents_to_disk.",
+    )
     train_util.add_masked_loss_arguments(parser)
     deepspeed_utils.add_deepspeed_arguments(parser)
     train_util.add_sd_saving_arguments(parser)
@@ -1193,7 +1199,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     train_util.verify_command_line_training_args(args)
-    if args.output_config and args.visit_plan_config is not None:
+    if args.output_config and (args.visit_plan_config is not None or args.visit_latent_cache_dir is not None):
         if not args.config_file:
             parser.error("--output_config requires --config_file")
         _validate_visit_plan(args, require_file=False)

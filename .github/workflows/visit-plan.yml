@@ -59,6 +59,8 @@ jobs:
           python -m pip install fastapi==0.95.1 uvicorn==0.22.0 httpx==0.24.1 websockets psutil pandas==2.2.3 python-multipart
       - name: Check portable plans, admission and round trips
         run: python -m unittest tests.test_visit_plan tests.test_visit_plan_gui tests.test_visit_plan_gui_api tests.test_visit_plan_progress -v
+      - name: Check capped scans, persistent latents, invalidation and interrupted warm-up
+        run: python -m unittest tests.test_visit_plan_index tests.test_visit_plan_latent_cache -v
       - name: Run the documented model-free checks
         run: |
           python -m tools.visit_plan example demo-visits
@@ -66,6 +68,8 @@ jobs:
           python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-plan.toml --backend sdxl-finetune --world-size 2
       - name: Verify two-rank losses, restart and unique ownership with Gloo
         run: python -m unittest tests.test_visit_plan_ddp -v
+      - name: Verify per-visit images, latents and masks across worker restarts
+        run: python -m unittest tests.test_visit_plan_flip -v
       - name: Run the staged Anima entry point
         run: python -m unittest tests.test_visit_plan_anima -v
       - name: Run the stable SDXL entry point
