@@ -27,6 +27,9 @@ config/presets/test*.toml
 
 tests/*
 !tests/test_visit_plan_mixed.py
+!tests/test_visit_plan_mixed_cache.py
+!tests/test_visit_plan_mixed_webui.py
+!tests/test_visit_plan_mixed_ddp.py
 
 huggingface/hub/models*
 huggingface/hub/version_diffusers_cache.txt

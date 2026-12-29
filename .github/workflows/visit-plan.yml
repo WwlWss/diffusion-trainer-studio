@@ -76,6 +76,10 @@ jobs:
         run: python -m unittest tests.test_visit_plan_sdxl -v
       - name: Check mixed-source Visit Plans (synthetic, real Anima data path)
         run: python -m unittest tests.test_visit_plan_mixed -v
+      - name: Check mixed-source cache compatibility, WebUI round trip and CLI parity
+        run: python -m unittest tests.test_visit_plan_mixed_cache tests.test_visit_plan_mixed_webui -v
+      - name: Verify mixed-source two-rank Gloo accumulation, resume and shared cache
+        run: python -m unittest tests.test_visit_plan_mixed_ddp -v
       - name: Check existing caption behavior
         run: python -m unittest tests.test_multi_caption_config tests.test_multi_caption_request_contract tests.test_multi_caption_safety tests.test_multi_caption_backend_matrix tests.test_multi_caption_runtime_parity -v
       - name: Check source switching and exports in Chromium
