@@ -43,6 +43,16 @@ python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-p
 - 根目录可用绝对路径或相对清单目录的路径，支持多个根。`visits` 位于清单目录内，`image` 相对指定根，拒绝绝对图片路径、盘符、路径穿越与逃出根目录的链接。只使用可信本地文件。
 - `source_variant` 表示输入图片版本，可为 `"1024"` 或 `"1536"`。实际训练面积由 `resolution` 指定。训练器 TOML 使用字符串格式，例如 `resolution = "1024"` 或 `resolution = "1024,1024"`。切换版本时另建计划，避免给同一 ID 加倍。
 - JSONL 推荐 UTF-8 无 BOM、LF 换行。对文件的实际字节计算摘要，含末行换行。可执行 `python -c "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('demo-visits/visits.jsonl').read_bytes()).hexdigest())"`。大文件建议分块计算。
+- 混合来源（`version` 2，目前仅 Anima 全参）：`source_variant` 写作 `"mixed"`，并用 `root_variants` 把每个根 ID 映射到 `"1024"` 或 `"1536"`（必须恰好覆盖 `roots` 的全部键，允许多个根同属一档）。每条展示仍然只写 `root`，版本由显式映射给出，不从目录名、长边、像素或文件名推断。示例：
+  ```json
+  {
+    "format": "dts.visit_plan", "version": 2, "source_variant": "mixed",
+    "roots": {"low": "./images-1024", "high": "./images-1536"},
+    "root_variants": {"low": "1024", "high": "1536"},
+    "cycle_counts": [2, 2], "visits": "visits.jsonl", "visits_sha256": "<sha256>"
+  }
+  ```
+  混合计划必须显式给出 `resolution`（不会从 `"mixed"` 推出尺寸），并要求 `enable_bucket = true`、`bucket_no_upscale = true`；不满足会被拒绝，SDXL 会明确提示混合模式仅支持 Anima。分桶仍由每个文件的实际宽高经同一个面积上限和步长计算，不改变 v1 算法。`check`/预检输出增加 `mixed` 块：每档每轮展示数与唯一资产、实际桶宽高分布、低档被 resize 放大与高档面积缩减>10% 的资产/展示数、桶轴/短边/宽高比极端统计及警告（`bucket_no_upscale` 模式下 `max_bucket_reso` 只约束放大网格，不限制单轴，例如 3072×64 桶不会被记作 1536）。`--metadata-only` 未读图的统计显示未核对。计划指纹和调度指纹纳入规范化后的 `root_variants`；只改变 JSON 键顺序不改变身份，修改映射或逐次来源会导致精确续训拒绝。latent 缓存对同一资产按解析后的版本身份区分（同资产不同 caption 仍复用，同页两版本不互相覆盖）；共享目录时以最小变体身份作为目录名：v1 1024 缓存可被含 1024 的混合计划复用；v1 1536 缓存在混合计划最小变体为 1536 时复用，若混合计划同时含 1024 则不会误用旧目录，而是安全重建。旧读取器会拒绝 `version` 2。
 
 ## WebUI
 

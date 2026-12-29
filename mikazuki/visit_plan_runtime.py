@@ -15,7 +15,7 @@ import uuid
 import torch
 
 from .visit_plan import VisitPlan, VisitSchedule, validate_config, fingerprint, _require
-from .visit_latent_cache import FORMAT, LatentStore, cache_root, encoder_identity, latent_key
+from .visit_latent_cache import FORMAT, LatentStore, cache_root, encoder_identity, encoder_identities, latent_key
 
 STATE_FILE = "dts_visit_progress.json"
 SDXL_CACHED = "per-image-v1"
@@ -73,6 +73,7 @@ class VisitDataset(torch.utils.data.Dataset):
         self.cache_to_disk = bool(getattr(args, "cache_latents_to_disk", False))
         self.sdxl_sampling = _sdxl_sampling(backend, vars(args))
         self.encoder_id = None
+        self.encoder_ids = {}
         self.backend = backend
         self.interpolation = getattr(args, "resize_interpolation", None)
         self.store = None
@@ -114,8 +115,9 @@ class VisitDataset(torch.utils.data.Dataset):
         info.image_size = tuple(self.schedule.sizes[2*index:2*index+2])
         info.bucket_reso, info.resized_size = self.schedule.buckets.select(*info.image_size)
         info.resize_interpolation = getattr(self.base, "resize_interpolation", None)
-        if self.encoder_id:
-            digest = latent_key(self.encoder_id, info, key, self.schedule.image_digest(index))
+        identity = self.encoder_ids.get(self.plan.variant(visit.root))
+        if identity:
+            digest = latent_key(identity, info, key, self.schedule.image_digest(index))
             if self.store:
                 info.latents_npz = str(self.store.path_for(digest))
             if not self._anima:
@@ -129,31 +131,42 @@ class VisitDataset(torch.utils.data.Dataset):
         torch.distributed.all_gather_object(results, value)
         return results
 
+    def _cache_folder(self, identities):
+        """Folder under the cache root; byte-identical to the old single identity for v1 plans.
+        Mixed plans use the first resolved variant identity so a compatible v1 single-source disk
+        cache is reused; per-file keys already include the per-asset resolved identity, so the
+        two versions never collide inside the shared folder."""
+        return identities[sorted(identities)[0]]
+
     def _cache(self, disk, limit, encode, model):
         _require(self.is_latent_cacheable(), "cache_latents incompatible with crop/color augmentation")
         _require(type(limit) is int and limit > 0, "vae_batch_size must be positive")
+        identities = None
         if disk or not self._anima:
-            error, identity = None, None
+            error = None
             try:
-                identity = encoder_identity(
-                    model, self.backend, self.plan.source_variant, flip=self.subset.flip_aug,
+                identities = encoder_identities(
+                    model, self.backend, self.plan.variants, flip=self.subset.flip_aug,
                     alpha=self.subset.alpha_mask, interpolation=self.interpolation,
                 )
                 if not self._anima:
+                    _require(not self.plan.mixed, "mixed Visit Plan is verified for anima-finetune only")
                     _require(self.sdxl_sampling == SDXL_CACHED and disk == self.cache_to_disk,
                              "SDXL latent cache mode differs from configuration")
-                    _require(self.encoder_id in (None, identity),
+                    _require(self.encoder_id in (None, identities[self.plan.source_variant]),
                              "SDXL latent encoder changed since checkpoint; restore the original VAE and settings "
                              "or load weights only to start a new run")
             except Exception as exc:
                 error = f"rank {self.rank}: {exc}"
-            results = self._rank_results((error, identity))
+            results = self._rank_results((error, identities))
             errors = [msg for msg, _ in results if msg]
             _require(not errors, f"cannot verify latent encoder: {errors}")
-            _require(len({key for _, key in results}) == 1, "ranks disagree on latent encoder")
-            self.encoder_id = identity
+            _require(len({fingerprint(key) for _, key in results}) == 1, "ranks disagree on latent encoder")
+            self.encoder_ids = identities
+            if not self._anima:
+                self.encoder_id = identities[self.plan.source_variant]
         if disk:
-            self.disk = self.cache_dir / FORMAT / identity[:24]
+            self.disk = self.cache_dir / FORMAT / self._cache_folder(identities)[:24]
             self.store = LatentStore(self.disk, self._anima, self.subset.flip_aug, self.subset.alpha_mask)
 
         self.cache_stats = dict(assets=0, hits=0, encoded=0, invalid=0)
@@ -191,7 +204,7 @@ class VisitDataset(torch.utils.data.Dataset):
             work = []
             try:
                 for idx, asset, info in pending:
-                    if self.encoder_id:
+                    if self.encoder_ids:
                         info.image = LatentStore.verified_image(info, schedule.image_digest(idx), self.subset.alpha_mask)
                     if store:
                         target = Path(info.latents_npz)
@@ -311,6 +324,8 @@ class VisitRuntime:
             policy = FLIP_POLICIES[backend] if config.get("flip_aug") else None
             saved = self._read_progress(folder, _sdxl_sampling(backend, config), policy)
         self.plan = VisitPlan(args.visit_plan_config)
+        _require(not (self.plan.mixed and backend != "anima-finetune"),
+                 "mixed Visit Plan is verified for anima-finetune only")
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
         _require(self.world_size > 0 and 0 <= self.rank < self.world_size, "invalid world size/rank")
@@ -445,6 +460,7 @@ class VisitRuntime:
         # accepting any disk hits or sampling the first remaining image.
         if self.dataset.sdxl_sampling == SDXL_CACHED:
             self.dataset.encoder_id = data["sdxl_latent_encoder"]
+            self.dataset.encoder_ids = {self.plan.source_variant: data["sdxl_latent_encoder"]}
         _require(data.get("plan_fingerprint") == self.plan.fingerprint, "plan fingerprint changed")
         if data.get("schedule_fingerprint") != self.schedule.fingerprint:
             changed = [key for key, value in self.schedule.details.items()
