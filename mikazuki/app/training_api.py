@@ -189,6 +189,7 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         "gradient_accumulation_steps": config.get("gradient_accumulation_steps", 1),
         "max_train_steps": config.get("max_train_steps"), "checked": inspection is not None,
         "fingerprint": None, "cycle_counts": None, "source_variant": None, "total_visits": None, "budget": None,
+        "root_variants": None, "mixed": None,
         **(inspection or {}),
     }
     counts = values["cycle_counts"]
@@ -204,10 +205,42 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         )
         if budget["truncated"]:
             budget_text += f" · 将提前结束，剩余 {budget['remaining_visits']} 次展示"
+    source_line = f"源图版本 {values['source_variant'] or '未检查'} · 展示数 {cycles}"
+    mixed = values.get("mixed")
+    if mixed:
+        lines = []
+        root_variants = values.get("root_variants") or {}
+        if root_variants:
+            lines.append("根版本 " + "，".join(f"{k}={v}" for k, v in root_variants.items()))
+        for variant, row in sorted(mixed.get("variants", {}).items()):
+            cycle_text = "、".join(f"第 {i} 轮 {n}" for i, n in enumerate(row.get("cycle_visits", []), 1))
+            line = f"{variant} 档 · {row.get('visits')} 次（{cycle_text}）"
+            if row.get("assets") is None:
+                line += " · 唯一资产/桶分布/放大与缩减统计 未核对"
+            else:
+                dims = row.get("bucket_dims_assets") or {}
+                top = sorted(dims.items(), key=lambda item: (-item[1], item[0]))[:6]
+                dims_text = "、".join(f"{k}×{v}张" for k, v in top) if top else "无"
+                line += (
+                    f" · 唯一资产 {row['assets']}\n"
+                    f"  桶轴 {row.get('bucket_axis_min')}–{row.get('bucket_axis_max')} · 短边最小 "
+                    f"{row.get('bucket_short_min')} · 宽高比最大 {row.get('bucket_aspect_max')} · "
+                    f"底面积比 {row.get('asset_area_ratio')}\n"
+                    f"  桶分布（种类 {len(dims)}，前 {len(top)}）{dims_text}\n"
+                    f"  低档二次放大类：resize 增大资产 {row.get('asset_resized_gt_file')}（{row.get('visit_resized_gt_file')} 次）"
+                    f"；桶尺寸改变资产 {row.get('asset_bucket_changed')}；面积缩减>10% 资产 "
+                    f"{row.get('asset_area_lt90pct')}（{row.get('visit_area_lt90pct')} 次）"
+                )
+            lines.append(line)
+        for warning in mixed.get("warnings", []):
+            lines.append(f"⚠ {warning}")
+        if mixed.get("note"):
+            lines.append(mixed["note"])
+        source_line += "\n" + "\n".join(lines)
     values["summary"] = "\n".join((
         f"Visit Plan · {prepared.train_type} · 使用计划原文，不额外抽选、丢词或重复",
         f"计划指纹 {values['fingerprint'] or '未检查'}",
-        f"源图版本 {values['source_variant'] or '未检查'} · 展示数 {cycles}",
+        source_line,
         f"分词长度 {tokenizer} · 文本缓存 off · {cache_summary}",
         f"1 epoch 包含全部轮次 · {limit} · 每卡 batch {values['train_batch_size']} × "
         f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}",

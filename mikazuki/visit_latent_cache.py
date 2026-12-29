@@ -50,8 +50,8 @@ def _vae_digest(model):
     return digest.hexdigest()
 
 
-def encoder_identity(model, backend, variant, *, flip, alpha, interpolation):
-    """Independent of the training plan, captions, worker count and step limit."""
+def _identity_material(model, backend, *, flip, alpha, interpolation):
+    """Encoder identity fields shared by all source variants (VAE hashed once)."""
     import torch
     import PIL
 
@@ -68,15 +68,28 @@ def encoder_identity(model, backend, variant, *, flip, alpha, interpolation):
         name: [type(proc).__module__, type(proc).__qualname__]
         for name, proc in getattr(model, "attn_processors", {}).items()
     }
-    return fingerprint({
-        "version": FORMAT, "backend": backend, "variant": variant,
+    return {
+        "version": FORMAT, "backend": backend,
         "vae": _vae_digest(model), "class": [cls.__module__, cls.__qualname__],
         "config": json.dumps([config, options], sort_keys=True, default=str),
         "dtype": str(getattr(model, "dtype", None)),
         "flip": flip, "alpha": alpha, "resize_interpolation": interpolation,
         "torch": torch.__version__, "pillow": PIL.__version__, "diffusers": _library_version("diffusers"),
         "opencv": _library_version("opencv-python") or _library_version("opencv-python-headless"),
-    })
+    }
+
+
+def encoder_identity(model, backend, variant, *, flip, alpha, interpolation):
+    """Independent of the training plan, captions, worker count and step limit."""
+    material = _identity_material(model, backend, flip=flip, alpha=alpha, interpolation=interpolation)
+    return fingerprint({**material, "variant": variant})
+
+
+def encoder_identities(model, backend, variants, *, flip, alpha, interpolation):
+    """One identity per source variant; the expensive VAE digest is computed once.
+    Each per-variant value is byte-identical to encoder_identity(...) for that variant."""
+    material = _identity_material(model, backend, flip=flip, alpha=alpha, interpolation=interpolation)
+    return {variant: fingerprint({**material, "variant": variant}) for variant in dict.fromkeys(variants)}
 
 
 def _validate_npz(path, info, *, anima, flip, alpha):

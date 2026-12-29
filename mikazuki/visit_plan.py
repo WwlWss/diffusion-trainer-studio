@@ -165,9 +165,10 @@ class VisitPlan:
         _require(self.manifest.stat().st_size <= MAX_LINE, "manifest too large")
         data = _json(self.manifest.read_bytes())
         _require(isinstance(data, dict) and data.get("format") == SCHEMA and
-                 type(data.get("version")) is int and data["version"] == 1, "invalid format/version")
+                 type(data.get("version")) is int and data["version"] in (1, 2), "invalid format/version")
+        version = data["version"]
+        self.version = version
         self.source_variant = data.get("source_variant")
-        _require(self.source_variant in ("1024", "1536"), "source_variant must be '1024' or '1536'")
         counts = data.get("cycle_counts")
         _require(isinstance(counts, list) and counts and all(type(n) is int and n >= 0 for n in counts)
                  and sum(counts) > 0, "invalid cycle_counts")
@@ -180,6 +181,23 @@ class VisitPlan:
         for key, value in roots.items():
             _require(key.strip() and isinstance(value, str) and value.strip() and "\0" not in value, "invalid root")
             self.roots[key] = (parent / value).resolve()
+        if version == 1:
+            _require(self.source_variant in ("1024", "1536"), "source_variant must be '1024' or '1536'")
+            _require("root_variants" not in data, "root_variants requires version 2")
+            self.root_variants = None
+            variant_signature = None
+        else:
+            _require(self.source_variant == "mixed", "version 2 requires source_variant 'mixed'")
+            raw_variants = data.get("root_variants")
+            _require(isinstance(raw_variants, dict), "mixed plan requires a root_variants mapping")
+            _require(set(raw_variants) == set(self.roots), "root_variants must cover exactly the declared roots")
+            for root_id in raw_variants:
+                _require(isinstance(raw_variants[root_id], str) and raw_variants[root_id] in ("1024", "1536"),
+                         "root_variants values must be '1024' or '1536'")
+            # Normalise ordering so JSON object key order alone never changes identity.
+            self.root_variants = {key: raw_variants[key] for key in sorted(raw_variants)}
+            variant_signature = [[key, self.root_variants[key]] for key in sorted(self.root_variants)]
+        self.mixed = version == 2
         self.path = _inside(parent, data.get("visits"))
         expected = data.get("visits_sha256")
         _require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected), "invalid visits_sha256")
@@ -188,19 +206,38 @@ class VisitPlan:
         self._stamp = self._signature()
         self.offsets = array("Q", [0])
         self.checks = array("Q")
+        self.root_cycle_visits = {key: [0] * len(counts) for key in self.roots}
         digest = sha256()
         with self.path.open("rb", buffering=1024 * 1024) as f:
             for cycle, count in enumerate(counts, 1):
                 for pos in range(count):
                     raw = f.readline(MAX_LINE + 1)
                     _require(0 < len(raw) <= MAX_LINE, f"({cycle}, {pos}) missing/oversized record")
-                    self._decode(raw, cycle, pos)
+                    visit = self._decode(raw, cycle, pos)
+                    self.root_cycle_visits[visit.root][cycle - 1] += 1
                     digest.update(raw)
                     self.checks.append(int.from_bytes(sha256(raw).digest()[:8], "big"))
                     self.offsets.append(self.offsets[-1] + len(raw))
             _require(not f.read(1), "extra records after cycle_counts")
         _require(digest.hexdigest() == expected and self._signature() == self._stamp, "visits_sha256 mismatch or file changed")
-        self.fingerprint = fingerprint([SCHEMA, 1, self.source_variant, counts, sorted(roots), expected])
+        identity = [SCHEMA, version, self.source_variant, counts, sorted(roots), expected]
+        if variant_signature is not None:
+            identity.append(variant_signature)
+        self.fingerprint = fingerprint(identity)
+
+    def variant(self, root):
+        """Resolved source version of one declared root. Explicit mapping only."""
+        if self.root_variants is None:
+            _require(root in self.roots, "unknown root")
+            return self.source_variant
+        _require(root in self.root_variants, "unknown root")
+        return self.root_variants[root]
+
+    @property
+    def variants(self):
+        seen = sorted(set(self.root_variants.values()) if self.root_variants is not None
+                      else {self.source_variant})
+        return seen
 
     def _signature(self):
         st = self.path.stat()
@@ -282,6 +319,7 @@ class BucketSettings:
     def create(cls, config, variant, backend):
         raw = config.get("resolution")
         if raw is None:
+            _require(variant != "mixed", "mixed plan requires an explicit resolution")
             raw = variant
         if isinstance(raw, str):
             _require(re.fullmatch(r"\s*\d+\s*(,\s*\d+\s*)?", raw),
@@ -341,6 +379,118 @@ class BucketSettings:
         return target, resized
 
 
+def _mixed_observe(mixed, variant, cycle, n_cycles, size, target, resized, is_new):
+    """Accumulate mixed-source preflight statistics while the schedule is built."""
+    m = mixed.get(variant)
+    if m is None:
+        m = mixed[variant] = dict(
+            visits=[0] * n_cycles, assets=0, bucket_assets=defaultdict(int), bucket_visits=defaultdict(int),
+            file_pixels_visits=0, bucket_pixels_visits=0, asset_file_pixels=0, asset_bucket_pixels=0,
+            asset_resized_gt_file=0, visit_resized_gt_file=0, asset_resized_changed=0, visit_resized_changed=0,
+            asset_bucket_changed=0, visit_bucket_changed=0, asset_area_lt90=0, visit_area_lt90=0,
+            asset_short_le128=0, visit_short_le128=0, asset_aspect_gt5=0, visit_aspect_gt5=0,
+            file_axis_min=None, file_axis_max=None, file_short_min=None, file_aspect_max=0.0)
+    m['visits'][cycle - 1] += 1
+    fw, fh = size
+    bw, bh = target
+    rw, rh = resized
+    f_area, b_area = fw * fh, bw * bh
+    m['file_pixels_visits'] += f_area
+    m['bucket_pixels_visits'] += b_area
+    dims = '%dx%d' % (bw, bh)
+    m['bucket_visits'][dims] += 1
+    enlarged = rw > fw or rh > fh
+    resized_changed = (rw, rh) != (fw, fh)
+    bucket_changed = (bw, bh) != (fw, fh)
+    loss = b_area * 10 < f_area * 9
+    short = min(bw, bh) <= 128
+    aspect = 20 * abs(bw * fh - bh * fw) > bh * fw
+    m['visit_resized_gt_file'] += enlarged
+    m['visit_resized_changed'] += resized_changed
+    m['visit_bucket_changed'] += bucket_changed
+    m['visit_area_lt90'] += loss
+    m['visit_short_le128'] += short
+    m['visit_aspect_gt5'] += aspect
+    f_aspect = max(fw / fh, fh / fw)
+    m['file_short_min'] = min(fw, fh) if m['file_short_min'] is None else min(m['file_short_min'], fw, fh)
+    m['file_axis_min'] = min(fw, fh) if m['file_axis_min'] is None else min(m['file_axis_min'], fw, fh)
+    m['file_axis_max'] = max(fw, fh) if m['file_axis_max'] is None else max(m['file_axis_max'], fw, fh)
+    m['file_aspect_max'] = max(m['file_aspect_max'], f_aspect)
+    if is_new:
+        m['assets'] += 1
+        m['asset_file_pixels'] += f_area
+        m['asset_bucket_pixels'] += b_area
+        m['bucket_assets'][dims] += 1
+        m['asset_resized_gt_file'] += enlarged
+        m['asset_resized_changed'] += resized_changed
+        m['asset_bucket_changed'] += bucket_changed
+        m['asset_area_lt90'] += loss
+        m['asset_short_le128'] += short
+        m['asset_aspect_gt5'] += aspect
+
+
+def _mixed_finalise(mixed, buckets):
+    """Turn the accumulator into a JSON-plain, sorted summary for preflight/WebUI."""
+    out = {}
+    for variant in sorted(mixed):
+        m = mixed[variant]
+        dims_assets = m.pop('bucket_assets')
+        dims_visits = m.pop('bucket_visits')
+        axes = [tuple(int(x) for x in dims.split('x')) for dims in dims_assets]
+        out[variant] = dict(
+            visits=sum(m['visits']), cycle_visits=list(m['visits']), assets=m['assets'],
+            bucket_dims_assets=dict(sorted(dims_assets.items())),
+            bucket_dims_visits=dict(sorted(dims_visits.items())),
+            bucket_axis_min=min(min(w, h) for w, h in axes) if axes else None,
+            bucket_axis_max=max(max(w, h) for w, h in axes) if axes else None,
+            bucket_short_min=min(min(w, h) for w, h in axes) if axes else None,
+            bucket_aspect_max=round(max(max(w / h, h / w) for w, h in axes), 4) if axes else None,
+            assets_bucket_long_gt_maximum=sum(
+                count for dims, count in dims_assets.items() if max(int(x) for x in dims.split('x')) > buckets.maximum),
+            assets_bucket_long_gt_resolution=sum(
+                count for dims, count in dims_assets.items()
+                if max(int(x) for x in dims.split('x')) > max(buckets.resolution)),
+            file_axis_min=m['file_axis_min'], file_axis_max=m['file_axis_max'],
+            file_short_min=m['file_short_min'], file_aspect_max=round(m['file_aspect_max'], 4),
+            asset_file_pixels=m['asset_file_pixels'], asset_bucket_pixels=m['asset_bucket_pixels'],
+            visit_file_pixels=m['file_pixels_visits'], visit_bucket_pixels=m['bucket_pixels_visits'],
+            asset_area_ratio=round(m['asset_bucket_pixels'] / m['asset_file_pixels'], 6) if m['asset_file_pixels'] else None,
+            visit_area_ratio=round(m['bucket_pixels_visits'] / m['file_pixels_visits'], 6) if m['file_pixels_visits'] else None,
+            asset_resized_gt_file=m['asset_resized_gt_file'], visit_resized_gt_file=m['visit_resized_gt_file'],
+            asset_resized_changed=m['asset_resized_changed'], visit_resized_changed=m['visit_resized_changed'],
+            asset_bucket_changed=m['asset_bucket_changed'], visit_bucket_changed=m['visit_bucket_changed'],
+            asset_area_lt90pct=m['asset_area_lt90'], visit_area_lt90pct=m['visit_area_lt90'],
+            asset_bucket_short_le128=m['asset_short_le128'], visit_bucket_short_le128=m['visit_short_le128'],
+            asset_bucket_aspect_gt5pct=m['asset_aspect_gt5'], visit_bucket_aspect_gt5pct=m['visit_aspect_gt5'],
+        )
+    return out
+
+
+def _mixed_warnings(report):
+    """Visible warnings for settings that would enlarge the low variant or shrink the high one."""
+    warnings = []
+    for variant, row in report.items():
+        if row['visits'] == 0:
+            continue
+        if row['asset_resized_gt_file']:
+            warnings.append(
+                f"{variant} variant: {row['asset_resized_gt_file']} assets ({row['visit_resized_gt_file']} visits) "
+                f"are enlarged by the resize step")
+        if row['asset_area_lt90pct']:
+            warnings.append(
+                f"{variant} variant: {row['asset_area_lt90pct']} assets ({row['visit_area_lt90pct']} visits) lose "
+                f">10% bucket area (asset bucket/file area ratio {row['asset_area_ratio']})")
+        if row['assets_bucket_long_gt_maximum']:
+            warnings.append(
+                f"{variant} variant: {row['assets_bucket_long_gt_maximum']} assets have a bucket axis above "
+                f"max_bucket_reso; in bucket_no_upscale mode the maximum only bounds the upscaling grid")
+        if row['visit_bucket_short_le128']:
+            warnings.append(f"{variant} variant: {row['visit_bucket_short_le128']} visits keep a bucket short edge <=128")
+        if row['visit_bucket_aspect_gt5pct']:
+            warnings.append(f"{variant} variant: {row['visit_bucket_aspect_gt5pct']} visits change aspect by more than 5%")
+    return warnings
+
+
 def _positive(config, key, default=1):
     value = config.get(key)
     if value is None or value == "":
@@ -396,6 +546,10 @@ class VisitSchedule:
         self.world_size = world_size
         self.seed = int(config.get("seed") or 0)
         self.buckets = BucketSettings.create(config, plan.source_variant, backend)
+        if plan.mixed:
+            _require(self.buckets.enabled and self.buckets.no_upscale,
+                     "mixed plan requires enable_bucket and bucket_no_upscale")
+            _require(backend == "anima-finetune", "mixed Visit Plan is verified for anima-finetune only")
         _require(type(world_size) is int and world_size >= 1, "invalid world size")
         self.width = world_size * self.batch
         self.order = array("Q")
@@ -414,12 +568,14 @@ class VisitSchedule:
             headers = HeaderIndex(cache_root(config), plan)
         sources = sha256()
         assets = {}
+        mixed = {} if plan.mixed else None
         offset = 0
         for cycle, n in enumerate(plan.cycle_counts, 1):
             bins = defaultdict(lambda: array("Q"))
             for index in range(offset, offset + n):
                 v = plan[index]
                 key = (v.root, v.image)
+                is_new = False
                 try:
                     first = assets.get(key)
                     if first is None:
@@ -434,15 +590,19 @@ class VisitSchedule:
                                 size = img.size
                         asset = len(assets) + 1
                         assets[key] = index
+                        is_new = True
                     else:
                         size = tuple(self.sizes[2*first:2*first+2])
                         asset = self._image_ids[first]
-                    target, _ = self.buckets.select(*size)
+                    target, resized = self.buckets.select(*size)
                 except Exception as exc:
                     raise ValueError(f"Visit Plan {v.id}: cannot inspect image: {exc}") from exc
                 self.sizes.extend(size)
                 self._image_ids.append(asset)
                 bins[target].append(index)
+                if mixed is not None:
+                    _mixed_observe(mixed, plan.variant(v.root), cycle, len(plan.cycle_counts), size, target,
+                                   resized, is_new)
             # Compact bucket slices, with a single seeded permutation per cycle.
             keys = sorted(bins)
             groups = array("Q", (b << 40 | i for b, key in enumerate(keys) for i in range(0, len(bins[key]), self.width)))
@@ -455,6 +615,7 @@ class VisitSchedule:
             self.cycle_ends.append(len(self))
         self.assets = len(assets)
         del assets
+        self.mixed_report = _mixed_finalise(mixed, self.buckets) if mixed is not None else None
         self.ends = array("Q")
         start = 0
         for last in self.cycle_ends:
@@ -477,6 +638,8 @@ class VisitSchedule:
                             settings={k: config.get(k) for k in ("flip_aug", "color_aug", "random_crop", "alpha_mask",
                                        "train_qwen3_text_encoder", "train_text_encoder", "train_text_encoder1", "train_text_encoder2",
                                        "resize_interpolation", "max_token_length", "t5_max_token_length", "qwen3_max_token_length")})
+        if plan.mixed:
+            self.details["root_variants"] = [[key, plan.root_variants[key]] for key in sorted(plan.root_variants)]
         if truncated:
             self.details["inputs_scope"] = "scheduled-v1"
         self.fingerprint = fingerprint(self.details)
@@ -562,8 +725,29 @@ def preflight(config: dict, train_type: str, *, inspect_images: bool = True) -> 
         result = dict(fingerprint=plan.fingerprint, cycle_counts=list(plan.cycle_counts), total_visits=len(plan),
                       source_variant=plan.source_variant, backend=train_type, budget=None,
                       images_checked=inspect_images, text_cache="off")
+        if plan.mixed:
+            _require(train_type == "anima-finetune", "mixed Visit Plan is verified for anima-finetune only")
+            buckets = BucketSettings.create(config, "mixed", train_type)
+            _require(buckets.enabled and buckets.no_upscale, "mixed plan requires enable_bucket and bucket_no_upscale")
+            result["root_variants"] = {key: plan.root_variants[key] for key in sorted(plan.root_variants)}
+            cycle_visits = {variant: [0] * len(plan.cycle_counts) for variant in plan.variants}
+            for root, counts in plan.root_cycle_visits.items():
+                target = cycle_visits[plan.root_variants[root]]
+                for i, n in enumerate(counts):
+                    target[i] += n
+            result["mixed"] = {
+                "checked": False,
+                "variants": {variant: {"visits": sum(counts), "cycle_visits": list(counts), "assets": None}
+                             for variant, counts in sorted(cycle_visits.items())},
+                "warnings": [],
+                "note": "metadata-only: images were not inspected; unique assets, bucket dims and enlargement/area "
+                        "statistics are not checked (未核对)",
+            }
         if inspect_images:
             schedule = VisitSchedule(plan, config, train_type, world_size=_positive(config, "world_size"),
                                      verify_pixels=True)
             result.update(budget=schedule.budget(), schedule_fingerprint=schedule.fingerprint)
+            if plan.mixed:
+                result["mixed"] = {"checked": True, "variants": schedule.mixed_report,
+                                   "warnings": _mixed_warnings(schedule.mixed_report)}
         return result
