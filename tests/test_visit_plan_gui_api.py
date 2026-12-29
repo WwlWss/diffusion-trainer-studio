@@ -85,8 +85,8 @@ class VisitPlanEndpoints(unittest.TestCase):
                 self.assertEqual(restored["parameter_policy_preview"], preview["parameter_policy_preview"])
                 self.assertEqual(restored["effective_config"], preview["effective_config"])
                 multi_gpu = self.success(api.preview_training_config, page, dict(raw, gpu_ids=["0", "1"]))
-                self.assertFalse(multi_gpu["runtime_ready"])
-                self.assertTrue(multi_gpu["runtime_blockers"])
+                self.assertEqual(multi_gpu["runtime_ready"], page == "anima-finetune")
+                self.assertEqual(bool(multi_gpu["runtime_blockers"]), page != "anima-finetune")
 
     def test_unrelated_pages_reject_direct_and_nested_plan_injection(self):
         for page in ("lora-master", "sdxl-lora", "flux-finetune", "anima-lora", "sd3-lora"):

@@ -159,8 +159,10 @@ def _rank(rank, folder, launch, backend=None, source=None):
                       USE_LIBUV="0", ACCELERATE_USE_CPU="true")
     torch.set_num_threads(1)
     root = Path(folder)
-    dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=80),
-                            init_method=(root/("rendezvous-"+launch)).as_uri())
+    from tests.anima_ddp_probe import ipv4_gloo
+    with ipv4_gloo():
+        dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=80),
+                                init_method=(root/("rendezvous-"+launch)).as_uri())
     try:
         if backend:
             _flip_resume(root, rank, launch, backend, source)

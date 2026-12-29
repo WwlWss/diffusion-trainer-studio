@@ -79,7 +79,52 @@ python -m tools.anima_visit_plan --visit_plan_config /data/plan.json --pretraine
 python scripts/stable/sdxl_train.py --visit_plan_config /data/plan.json --pretrained_model_name_or_path /models/sdxl.safetensors --resolution 1024,1024 --enable_bucket --bucket_reso_steps 32 --max_bucket_reso 2048 --max_token_length 225 --output_dir output/sdxl --save_state --save_every_n_steps 100
 ```
 
-Standard 双进程入口分别为 `accelerate launch --multi_gpu --num_processes 2 --module tools.anima_visit_plan` 和 `accelerate launch --multi_gpu --num_processes 2 scripts/stable/sdxl_train.py`，后接同样选项。各进程必须看到相同的计划、图片和共享输出目录。保留原有 Component 单卡、精度与参数策略准入。未开放 LoRA、DeepSpeed、fused backward、自定义数据集类或远程状态恢复。
+Standard 双进程入口分别为 `accelerate launch --multi_gpu --num_processes 2 --module tools.anima_visit_plan` 和 `accelerate launch --multi_gpu --num_processes 2 scripts/stable/sdxl_train.py`，后接同样选项。各进程必须看到相同的计划、图片和共享输出目录。未开放 LoRA、DeepSpeed、fused backward、自定义数据集类或远程状态恢复。
+
+## Anima Component DDP
+
+**当前范围为 Anima 全参、单机复制式 DDP、Visit Plan v1 或 v2。** 每张卡都要放得下完整模型、梯度和优化器状态。SDXL 仍只支持单来源计划，Component 多卡也未开放给普通目录、其他模型或 Qwen3 联训。单卡和 Standard 任务按原有流程使用。
+
+1. 在 Anima 全参页选择 Visit Plan，指定计划文件，按所需顺序勾选显卡。例如选第 3、1 号卡，子进程使用逻辑设备 0、1。若父进程已有可见卡列表，选择按该列表中的本地编号映射。不要把物理卡号、进程数或 rank 写入训练 TOML。
+2. 选择 Component，可从 `component-anima-finetune-muon.toml` 开始。冻结 Qwen3 和 VAE。LLM Adapter 可单独配置 AdamW 和 LR 或冻结。Muon 只用于符合条件的矩阵，必须显式设置独立 AdamW 回退及回退 LR。也可全部使用 AdamW，并分别设置组件 LR。卡数不会自动放大学习率。
+3. 使用普通 BF16 混合精度或 FP32。可开普通梯度检查点、静态图和全局梯度裁剪。关闭 CPU/offload 检查点、文本输出缓存、随机改写标注、随机裁剪、色彩增强、Full BF16、FP8、块交换、编译、融合更新和模型分片。详见[参数策略说明](parameter-policy.md#anima-full-with-a-single-host-and-multiple-gpus)。
+4. 点击预检。配置可用时，尚未检查的资产和实际参数量会分别标明。修改显卡、清单、策略、缓存、每卡批量或累积后请重新预检。导出 `.dts.json` 会包含有效 TOML、策略文件及其哈希，导入时保留本机当前选卡，重新计算预算。运行时才会核对设备、参数归属、实际元素数和调度器。
+
+在仓库根目录用一个新目录生成离线夹具。它包含两档合成图像、v2 清单、策略文件和有效 TOML。图片尺寸刻意缩小，来源档位与实际分桶尺寸分别记录。以下两条命令不会启动训练。
+
+```bash
+python -m tools.visit_plan example demo --component-ddp
+python -m tools.visit_plan check demo/plan.json --config demo/train.toml --backend anima-finetune --world-size 2
+```
+
+预期为 4 次展示、4 个同步批次、2 个更新窗口、4 个空 rank 占位。名义有效 batch 为 `W × B × G`，本例为 4。每轮分别对每个桶按 `ceil(展示数 / (W × B))` 求同步批次数，再按 `ceil(该轮同步批次数 / G)` 求更新窗口数，最后跨轮求和。尾窗单独提交，按该窗口全局真实展示数归一化。占位会参与通信，不计入展示或损失分母。预检输出 `component_ddp_config_only` 表示通过配置检查，`data_only` 仅表示检查数据。`runtime_verified` 在离线检查时始终为 false。
+
+下面的命令**会启动训练**。先在有对应硬件的机器上准备完整的 `train.toml` 和它引用的同一策略文件、模型路径、清单和新输出目录。CLI 读取有效训练 TOML，不能将 GUI 的 `.dts.json` 直接传给训练器。保持相同工作目录。选择两张可见 GPU 时，启动和从已有状态恢复分别使用以下命令。
+
+```bash
+accelerate launch --multi_gpu --num_machines 1 --num_processes 2 --module tools.anima_visit_plan --config_file train.toml
+accelerate launch --multi_gpu --num_machines 1 --num_processes 2 --module tools.anima_visit_plan --config_file train.toml --resume output/run-step00000100-state
+```
+
+设置 `save_state=true` 和 `save_every_n_steps` 后，在完整窗口边界保存。只有所有进程都完成写入并核对文件清单后才会发布断点。恢复使用实际生成的状态目录，包含模型、组合优化器与调度器、`dts_parameter_policy_manifest.json`、`dts_visit_progress.json` 和各 rank 的 RNG 文件。保持 W/B/G、种子、输入、预算、来源、冻结集合、优化器、LR、调度器、损失函数、时间步、精度与梯度配置一致。冻结的 Qwen3、VAE 和分词器也要保持一致。已完成的计划仍会验证状态，随后退出。改分组、LR 或拓扑请用模型权重新建任务，不传 `--resume`。共享磁盘缓存的复用资格独立于续训资格。内存缓存只重建各进程剩余批次所需的资产，包含占位读取。
+
+### 离线回归与双 CUDA 验收
+
+在安装训练依赖并初始化固定子模块的环境中执行。前四条使用合成数据和 CPU，生成训练器测试只替换外部权重及重型模型计算。可通过 `DTS_DDP_LOG_DIR` 保留各 rank 的日志。浏览器测试还需要 Playwright 和 Chromium。
+
+```bash
+python -m unittest -v tests.test_anima_ddp_host tests.test_anima_ddp_contract
+python -m unittest -v tests.test_anima_ddp_numerics
+python -m unittest -v tests.test_anima_ddp_entry
+python -m unittest -v tests.test_anima_ddp_faults
+python -m unittest -v tests.test_anima_ddp_browser
+```
+
+Linux 实机另行显式启动下列小模型验收，输出目录必须是新目录。脚本检查两卡 NCCL、BF16、梯度更新与恢复，记录每卡显存峰值、共享缓存命中和包含诊断与保存开销的吞吐。CPU 测试不能证明实机性能。正式权重和长程收敛仍需单独验证。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python -m tools.verify_anima_ddp_cuda --run --output /tmp/dts-anima-nccl
+```
 
 ## 分桶、尾批与恢复
 
