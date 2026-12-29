@@ -193,6 +193,20 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         **(inspection or {}),
     }
     counts = values["cycle_counts"]
+    values["nominal_effective_batch"] = (
+        values["world_size"] * values["train_batch_size"] * values["gradient_accumulation_steps"]
+    )
+    component_ddp = bool(config.get("parameter_policy_config") and values["world_size"] > 1)
+    admission = ""
+    if component_ddp:
+        values["component_ddp"] = {
+            "config_supported": not prepared.runtime_blockers,
+            "runtime_verified": False,
+            "parameter_counts": None,
+        }
+        support = "配置可用" if not prepared.runtime_blockers else "配置不可用"
+        assets = "已核对计划图片" if inspection else "未核对资产"
+        admission = f"\nComponent DDP · {support} · {assets} · 参数归属、元素数与进程拓扑待运行时验证"
     cycles = "、".join(f"第 {i} 轮 {n}" for i, n in enumerate(counts, 1)) if counts else "未检查"
     limit = f"上限 {values['max_train_steps']} 步" if values["max_train_steps"] else "遍历一次"
     budget = values["budget"]
@@ -205,6 +219,13 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         )
         if budget["truncated"]:
             budget_text += f" · 将提前结束，剩余 {budget['remaining_visits']} 次展示"
+        for row in budget["cycles"]:
+            budget_text += (
+                f"\n第 {row['cycle']} 轮 · 有效展示 {row['scheduled_visits']} / {row['total_visits']}"
+                f" · 同步批次 {row['sync_batches']} / {row['full_sync_batches']}"
+                f" · 更新窗口 {row['optimizer_steps']} / {row['full_optimizer_steps']}"
+                f" · 空 rank 占位 {row['placeholders']}"
+            )
     source_line = f"源图版本 {values['source_variant'] or '未检查'} · 展示数 {cycles}"
     mixed = values.get("mixed")
     if mixed:
@@ -245,7 +266,8 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         source_line,
         f"分词长度 {tokenizer} · 文本缓存 off · {cache_summary}",
         f"1 epoch 包含全部轮次 · {limit} · 每卡 batch {values['train_batch_size']} × "
-        f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}",
+        f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}"
+        f" · 名义有效 batch {values['nominal_effective_batch']}{admission}",
         budget_text,
     ))
     return values
@@ -389,13 +411,15 @@ async def preview_training_config(request: Request):
 
 @router.post("/training/visit-plan/preflight")
 async def preflight_visit_plan(request: Request):
-    """Read local plan data independently of trainer, model and GPU admission."""
+    """Check plan data and configuration without loading models or opening CUDA."""
     try:
         page_type, config, _ = _decode_training_admission_request(await request.body(), purpose="preview")
         prepared = prepare_request_config(config, page_type, launch=False)
         validate_prepared_config(prepared, False)
         if not prepared.config.get("visit_plan_config"):
             raise ValueError("请先选择 Visit Plan 并填写 visit_plan_config。")
+        if prepared.runtime_blockers and len(prepared.gpu_ids or []) > 1:
+            raise ValueError("\n".join(prepared.runtime_blockers))
         from mikazuki.visit_plan import preflight
 
         payload = _prepared_payload(prepared)
@@ -447,6 +471,13 @@ async def rehydrate_training_config(request: Request):
                 raise ValueError("Training bundle 缺少 toml 文本。")
             sidecars = _validated_bundle_sidecars(bundle.get("sidecars", {}))
             effective = toml.loads(toml_text)
+            if page_backend == "anima-finetune" and effective.get("visit_plan_config"):
+                # A portable bundle must not silently fall back to a policy
+                # from another local task, or drop an orphaned sidecar.
+                policy_files = {key for key in sidecars if key.startswith("config/autosave/parameter-policy/")}
+                referenced = effective.get("parameter_policy_config")
+                if policy_files != ({referenced} if referenced else set()):
+                    raise ValueError("Visit Plan bundle 中的 parameter_policy_config 必须引用唯一匹配的策略文件。")
         gui_state = rehydrate_trainer_config(effective, str(page_type), sidecars=sidecars)
         if sidecars is not None:
             # Import is the one place where unpacking a portable bundle is an
@@ -475,8 +506,17 @@ async def create_toml_file(request: Request):
         # Both features can require a staged Anima runtime. Do not create
         # the runtime or output folders until asset checks have succeeded.
         component_start = bool(prepared.config.get("parameter_policy_config") or prepared.config.get("visit_plan_config"))
+        launch_options = {}
         if component_start:
             validate_prepared_config(prepared, True, check_trainer=False)
+            if (prepared.train_type == "anima-finetune" and prepared.config.get("parameter_policy_config")
+                    and prepared.config.get("visit_plan_config") and len(prepared.gpu_ids or []) > 1):
+                # Check the manifest and mixed-source constraints before
+                # staging the trainer. Pixel inspection remains opt-in.
+                from mikazuki.visit_plan import preflight
+
+                await run_in_threadpool(preflight, prepared.config, prepared.train_type, inspect_images=False)
+                launch_options["anima_ddp_world_size"] = len(prepared.gpu_ids)
             prepare_runtime_trainer(prepared)
             validate_prepared_trainer(prepared)
             materialize_anima_launch_side_effects(prepared.config, prepared.train_type)
@@ -500,6 +540,7 @@ async def create_toml_file(request: Request):
         page_train_type=str(page_type or prepared.train_type),
         run_id=run_id,
         admission_intent=prepared.admission_intent,
+        **launch_options,
     )
     if result.status == "success" and prepared.warnings:
         result.data = dict(result.data or {})

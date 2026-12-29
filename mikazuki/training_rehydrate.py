@@ -377,7 +377,9 @@ def rehydrate_trainer_config(
             config["lr_scheduler"] = "custom"
 
     if page_train_type == "anima-finetune":
-        if "learning_rate" in config:
+        # A Component import must not turn the optional low-level trainer
+        # default into a GUI alias which the policy compiler discards.
+        if "learning_rate" in config and not (parameter_policy_path and config.get("visit_plan_config")):
             config["anima_finetune_learning_rate"] = str(config.pop("learning_rate"))
         for field in (
             "self_attn_lr", "cross_attn_lr", "mlp_lr", "mod_lr", "llm_adapter_lr",

@@ -45,6 +45,10 @@ def patch_train_network(text: str) -> str:
             raise ValueError("This trainer does not accept experimental_full_bf16_ack.")
         if getattr(args, "sd3_reproducible", False) is not False:
             raise ValueError("This trainer does not support sd3_reproducible.")
+        if os.environ.get("DTS_ANIMA_DDP_WORLD_SIZE") or (
+            parameter_policy_requested and int(os.environ.get("WORLD_SIZE", "1")) > 1
+        ):
+            raise ValueError("Anima Component DDP requires anima-finetune and a Visit Plan. LoRA is unsupported.")
         if parameter_policy_requested:
             from library import dts_parameter_policy_bridge
             dts_parameter_policy_bridge.preflight_component_runtime_booleans(
@@ -184,6 +188,11 @@ def patch_anima_train(text: str) -> str:
     if getattr(args, "sd3_reproducible", False) is not False:
         raise ValueError("This trainer does not support sd3_reproducible.")
     parameter_policy_requested = bool(str(getattr(args, "parameter_policy_config", "") or "").strip())
+    if not parameter_policy_requested and (
+        os.environ.get("DTS_ANIMA_DDP_WORLD_SIZE")
+        or str(getattr(args, "optimization_mode", "")).strip().lower() == "component"
+    ):
+        raise ValueError("Component training requires parameter_policy_config.")
     if parameter_policy_requested:
         from library import dts_parameter_policy_bridge
         dts_parameter_policy_bridge.preflight_component_runtime_booleans(
@@ -191,6 +200,8 @@ def patch_anima_train(text: str) -> str:
         )
         from mikazuki import parameter_policy_legacy_admission as legacy_admission
         admission_intent, initial_snapshot = legacy_admission.begin(args, train_type="anima-finetune")
+        from mikazuki import anima_ddp
+        anima_ddp.preflight(args, visit_trainer=False)
     args_util.verify_training_args(args)
 """,
         "Anima Full pre-dataset, pre-Qwen Component preflight",

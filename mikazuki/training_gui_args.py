@@ -159,7 +159,7 @@ def _normalize_paths_and_gpu(config: dict) -> None:
     if isinstance(gpu_ids, list):
         normalized = []
         for value in gpu_ids:
-            match = re.search(r"GPU\s+(\d+):", str(value))
+            match = re.fullmatch(r"GPU\s+([0-9]+):.*", str(value).strip())
             normalized.append(match.group(1) if match else str(value))
         config["gpu_ids"] = normalized
 

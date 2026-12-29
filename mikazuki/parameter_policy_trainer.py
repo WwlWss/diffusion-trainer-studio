@@ -558,6 +558,8 @@ class ParameterPolicyTrainerSession:
     resume_requested: bool = False
     _pending_resume_progress: dict[str, Any] | None = None
     _resume_source_checkpoint_id: str | None = None
+    # Supplied only by the replicated Anima Visit Plan path, before registering hooks.
+    anima_ddp_identity: dict[str, Any] | None = None
 
     @property
     def trainable_parameters(self) -> tuple[Any, ...]:
@@ -1101,6 +1103,9 @@ class ParameterPolicyTrainerSession:
             expected_device,
             current_cuda_index=current_cuda_index,
         )
+        # Accelerator(MULTI_CPU) reports cpu:0, but Torch CPU parameters have no index.
+        if self.anima_ddp_identity is not None and resolved_expected_device.type == "cpu":
+            resolved_expected_device = torch.device("cpu")
 
         mismatches: list[str] = []
         for parameter in self.trainable_parameters:
@@ -1127,7 +1132,7 @@ class ParameterPolicyTrainerSession:
 
             if not _same_runtime_device(
                 actual_device,
-                expected_device,
+                resolved_expected_device,
                 current_cuda_index=current_cuda_index,
             ):
                 mismatches.append(
@@ -1428,6 +1433,8 @@ class ParameterPolicyTrainerSession:
                 for entry in composite_scheduler.entries
             ]
 
+        if self.anima_ddp_identity is not None:
+            manifest["anima_ddp"] = self.anima_ddp_identity
         execution_payload = self._execution_identity_payload()
         if execution_payload is not None:
             execution_identity, execution_signature = execution_payload

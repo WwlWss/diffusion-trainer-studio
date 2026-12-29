@@ -8,6 +8,7 @@ fixed order, and the concrete trainer path is swapped only for that launch.
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -85,6 +86,8 @@ def _cache_key(features: tuple[str, ...]) -> str:
         digest.update(Path(metadata_patch.__file__).read_bytes())
     if _FEATURE_PARAMETER_POLICY_RUNTIME in features:
         digest.update(Path(parameter_policy_runtime_patch.__file__).read_bytes())
+        for name in ("anima_ddp.py", "anima_ddp_admission.py", "anima_ddp_state.py", "parameter_policy_trainer.py"):
+            digest.update(Path(__file__).with_name(name).read_bytes())
         bridge = Path(__file__).resolve().parents[1] / "scripts" / "dev" / "library" / "dts_parameter_policy_bridge.py"
         digest.update(bridge.read_bytes())
     return digest.hexdigest()[:16]
@@ -145,6 +148,7 @@ def _has_parameter_policy_runtime_capability(target: Path) -> bool:
         target / "anima_train_network.py": ('return "anima-lora"',),
         target / "anima_train.py": (
             '"anima-finetune"',
+            "anima_ddp.preflight(",
             "admission_snapshot=admission_snapshot",
             "admission_intent=admission_intent",
             "finalize_after_prepare",
@@ -196,7 +200,33 @@ def _is_valid_materialized_tree(target: Path, features: tuple[str, ...]) -> bool
         and not _has_parameter_policy_runtime_capability(target)
     ):
         return False
+    if _FEATURE_VISIT in features and _FEATURE_PARAMETER_POLICY_RUNTIME in features:
+        trainer = (target / "anima_train.py").read_text(encoding="utf-8")
+        if not all(marker in trainer for marker in (
+            "anima_ddp.preflight(args, visit_trainer=True)", "anima_ddp.bind(",
+            "anima_ddp.before_prepare(", "anima_ddp.after_prepare(", "anima_ddp.after_resume(",
+            "anima_ddp.step(", "num_processes=1,", "lr_scheduler.split_batches = True",
+        )):
+            return False
     return True
+
+
+@contextmanager
+def _stage_lock(target: Path):
+    """Serialize cold staging and replacement of stale trees across ranks.
+
+    Keep the lock file (not its lock) between launches. Removing it on exit
+    could let a new process bypass another publisher waiting on the old inode.
+    """
+    with target.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # descriptor close releases the lock, including on process exit
 
 
 def _apply_patch_map(patched: dict[Path, str]) -> None:
@@ -242,9 +272,15 @@ def materialize_anima_runtime_tree(
     # Keep the staged path deliberately short for Windows installations near
     # MAX_PATH. Feature/head/revision details live in the marker, not the name.
     target = root / f"a-{_cache_key(features)}"
+    with _stage_lock(target):
+        return _stage_tree(target, source, features)
+
+
+def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
     if _is_valid_materialized_tree(target, features):
         return target
 
+    root = target.parent
     temp = root / f".{target.name}.{uuid.uuid4().hex}.tmp"
     try:
         temp.mkdir(parents=True, exist_ok=False)
@@ -306,18 +342,8 @@ def materialize_anima_runtime_tree(
             )
 
         if target.exists():
-            if _is_valid_materialized_tree(target, features):
-                shutil.rmtree(temp, ignore_errors=True)
-                return target
             shutil.rmtree(target)
-        try:
-            os.replace(temp, target)
-        except OSError:
-            # Multiple Accelerate workers may stage the same CLI launch. Only
-            # accept a competing publication if its full feature set is ready.
-            if not _is_valid_materialized_tree(target, features):
-                raise
-            shutil.rmtree(temp, ignore_errors=True)
+        os.replace(temp, target)
     except Exception:
         shutil.rmtree(temp, ignore_errors=True)
         raise

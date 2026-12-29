@@ -27,6 +27,7 @@ def run_prepared_train(
     page_train_type: str | None = None,
     run_id: str | None = None,
     admission_intent: RequestAdmissionIntent | None = None,
+    anima_ddp_world_size: int | None = None,
 ):
     """Start Accelerate without mutating trainer configuration again.
 
@@ -106,9 +107,24 @@ def run_prepared_train(
     env["ACCELERATE_DISABLE_RICH"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONWARNINGS"] = "ignore::FutureWarning,ignore::UserWarning"
+    if anima_ddp_world_size is not None:
+        if (page_train_type != "anima-finetune" or type(anima_ddp_world_size) is not int
+                or anima_ddp_world_size < 2 or anima_ddp_world_size != len(selected_gpu_ids)):
+            return APIResponse(status="error", message="Anima Component DDP 的进程数与 GPU 选择不一致。")
+        env["DTS_ANIMA_DDP_WORLD_SIZE"] = str(anima_ddp_world_size)
 
     if selected_gpu_ids:
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(selected_gpu_ids)
+        visible = selected_gpu_ids
+        if anima_ddp_world_size is not None and env.get("CUDA_VISIBLE_DEVICES"):
+            # GUI numbers are local to the parent process. Map through any
+            # parent mask exactly once, preserving the selection order.
+            parent = [part.strip() for part in env["CUDA_VISIBLE_DEVICES"].split(",")]
+            if any(int(index) >= len(parent) for index in selected_gpu_ids):
+                return APIResponse(status="error", message="GPU 选择超出 CUDA_VISIBLE_DEVICES 的范围。")
+            visible = [parent[int(index)] for index in selected_gpu_ids]
+            if not all(visible) or len(set(visible)) != len(visible):
+                return APIResponse(status="error", message="CUDA_VISIBLE_DEVICES 中映射的设备为空或重复。")
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(visible)
         log.info(f"Using GPU(s) / 使用 GPU: {selected_gpu_ids}")
         if not isolated and len(selected_gpu_ids) > 1:
             args[3:3] = ["--multi_gpu", "--num_processes", str(len(selected_gpu_ids))]

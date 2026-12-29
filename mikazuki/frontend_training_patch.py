@@ -318,6 +318,13 @@ def patch_training_layout_js(content: str) -> str:
     )
     content = _replace_once(
         content,
+        '++__policyBootstrapGeneration.value,a.value=clone(B),ElMessage.success',
+        'if(B.visit_plan_config&&Array.isArray(a.value?.gpu_ids))B.gpu_ids=clone(a.value.gpu_ids);'
+        '++__policyBootstrapGeneration.value,a.value=clone(B),ElMessage.success',
+        "retain current host GPU selection when importing a portable plan",
+    )
+    content = _replace_once(
+        content,
         'l.value=JSON.parse(_).map(m=>(!m.name&&m.value&&m.value.output_name',
         'l.value=JSON.parse(_).map(m=>(__restoreDatasetSource(m.value),!m.name&&m.value&&m.value.output_name',
         "restore pre-Visit Plan history",
@@ -348,7 +355,9 @@ def patch_training_layout_js(content: str) -> str:
         content,
         'watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);',
         'watch(()=>a.value&&a.value.optimization_mode,__syncPolicyMode);'
-        'watch(__previewGeneration,()=>{__visitPreview.value=null},{flush:"sync"});',
+        'watch(__previewGeneration,()=>{__visitPreview.value=null;'
+        'if(a.value?.dataset_source==="visit_plan")__effectiveToml.value="正在重新计算 Visit Plan 预览…";'
+        '},{flush:"sync"});',
         "discard stale visit preflight on edit",
     )
     content = _replace_once(

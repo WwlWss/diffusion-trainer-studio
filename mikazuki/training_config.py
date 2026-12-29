@@ -226,6 +226,14 @@ def prepare_training_config(
     if selected_plan or "visit_plan_config" in config:
         normalize_dataset_source(config)
     overrides = config.get("__ui_custom_overrides")
+    if (requested == "anima-finetune" and config.get("parameter_policy_config")
+            and isinstance(gpu_ids, (list, tuple)) and len(gpu_ids) > 1):
+        # Legacy Anima page normalization removes these stale Flux/LoRA
+        # controls. A DDP request must explicitly resolve them instead.
+        discarded = [key for key in ("compile", "fp8_base", "fp8_base_unet")
+                     if (overrides or {}).get(key, config.get(key))]
+        if discarded:
+            raise ValueError("Anima Component DDP 请关闭 " + ", ".join(discarded))
     normalize_visit_plan_options(config, requested, overrides)
     validate_visit_plan_config(config, requested, overrides)
     if "visit_plan_config" in config:

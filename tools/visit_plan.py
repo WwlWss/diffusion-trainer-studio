@@ -16,7 +16,7 @@ from mikazuki.visit_plan import preflight, fingerprint, validate_config
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def example(output):
+def example(output, *, component_ddp=False):
     from PIL import Image
     output.mkdir(parents=True, exist_ok=False)
     (output / "images").mkdir()
@@ -28,9 +28,37 @@ def example(output):
         for pos, caption in enumerate(pair):
             rows.append(dict(cycle=cycle, pos=pos, root="main", image="a.png", caption=caption))
     raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
-    (output / "visits.jsonl").write_bytes(raw)
     data = dict(format="dts.visit_plan", version=1, roots={"main": "./images"}, source_variant="1024",
                 cycle_counts=[2, 2], visits="visits.jsonl", visits_sha256=sha256(raw).hexdigest())
+    if component_ddp:
+        import toml
+        from mikazuki.parameter_policy import canonicalize_parameter_policy, serialize_parameter_policy
+        from mikazuki.parameter_policy_editor import normalize_parameter_policy_editor_state
+
+        # A tiny dataset for offline budgeting. No model paths or host GPU IDs.
+        (output / "second").mkdir()
+        Image.new("RGB", (192, 128), (100, 140, 210)).save(output / "second" / "a.png")
+        data.update(version=2, source_variant="mixed", root_variants={"main": "1024", "second": "1536"})
+        data["roots"]["second"] = "./second"
+        for row in rows:
+            if row["pos"] == 1:
+                row.update(root="second", caption=row["caption"] + ", @_@")
+        raw = b"".join((json.dumps(r) + "\n").encode() for r in rows)
+        data["visits_sha256"] = sha256(raw).hexdigest()
+        preset = toml.load(ROOT / "config/presets/component-anima-finetune-muon.toml")["data"]
+        normalize_parameter_policy_editor_state(preset)
+        policy = canonicalize_parameter_policy(dict(optimizer_profiles=preset["parameter_policy_profiles"],
+                                                    components=preset["parameter_policy_components"]))
+        name, content = serialize_parameter_policy(policy)
+        sidecar = output / Path(name).name
+        sidecar.write_bytes(content.encode("utf-8"))
+        cfg = dict(visit_plan_config=(output / "plan.json").as_posix(), parameter_policy_config=sidecar.as_posix(),
+                   resolution="1536", enable_bucket=True, bucket_no_upscale=True, bucket_reso_steps=32,
+                   min_bucket_reso=32, max_bucket_reso=2048, seed=4, train_batch_size=1,
+                   gradient_accumulation_steps=2, gradient_checkpointing=True, mixed_precision="bf16",
+                   lr_scheduler="linear", save_state=True, save_every_n_steps=1)
+        (output / "train.toml").write_text(toml.dumps(cfg), encoding="utf-8")
+    (output / "visits.jsonl").write_bytes(raw)
     (output / "plan.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     return output / "plan.json"
 
@@ -172,6 +200,7 @@ def main():
     actions = parser.add_subparsers(dest="command", required=True)
     demo = actions.add_parser("example")
     demo.add_argument("directory", type=Path)
+    demo.add_argument("--component-ddp", action="store_true", help="Create a synthetic v2 plan, TOML and policy")
     for action in ("check", "diagnose"):
         p = actions.add_parser(action)
         p.add_argument("manifest", type=Path)
@@ -186,22 +215,54 @@ def main():
             p.add_argument("--pages", type=int, default=128, help="First N image identities, all their visits")
     args = parser.parse_args()
     if args.command == "example":
-        print(example(args.directory))
+        print(example(args.directory, component_ddp=args.component_ddp))
         return
     cfg = {}
     if args.config:
         import toml
-        for name, value in toml.load(args.config).items():
+        raw = toml.load(args.config)
+        for name, value in raw.items():
             if isinstance(value, dict):
                 cfg.update(value)
             else:
                 cfg[name] = value
+        if cfg.get("parameter_policy_config") and any(isinstance(v, dict) for v in raw.values()):
+            parser.error("Component requires flat Trainer TOML.")
+        if (args.command == "check" and args.world_size > 1 and cfg.get("parameter_policy_config")
+                and not cfg.get("visit_plan_config")):
+            parser.error("Component DDP requires visit_plan_config in the effective TOML.")
     if "visit_plan_config" in cfg and Path(cfg["visit_plan_config"]).resolve() != args.manifest.resolve():
         parser.error("visit_plan_config and manifest do not refer to the same plan")
     cfg.update(visit_plan_config=str(args.manifest))
     if args.command == "check":
+        if args.world_size < 1:
+            parser.error("--world-size must be positive")
+        from mikazuki.anima_ddp_admission import LAUNCHER_FIELDS, anima_ddp_blockers
+
+        declared = sorted(key for key in cfg if key.lower() in LAUNCHER_FIELDS)
+        if declared:
+            parser.error(f"Remove {', '.join(declared)} from trainer TOML and use --world-size.")
+        policy_path = cfg.get("parameter_policy_config")
+        if cfg.get("optimization_mode") == "component" and not policy_path:
+            parser.error("Component check requires an effective TOML with parameter_policy_config.")
+        admission = "data_only"
+        if policy_path and args.world_size > 1:
+            from mikazuki.parameter_policy import load_parameter_policy_sidecar, parameter_policy_runtime_blockers
+
+            policy, _ = load_parameter_policy_sidecar(policy_path)
+            problems = anima_ddp_blockers(
+                policy, train_type=args.backend, effective_config=cfg, world_size=args.world_size,
+            )
+            problems.extend(parameter_policy_runtime_blockers(
+                policy, train_type=args.backend, effective_config=cfg,
+                integrated_train_types={"anima-finetune"}, require_assets=False,
+            ))
+            if problems:
+                parser.error("\n".join(dict.fromkeys(problems)))
+            admission = "component_ddp_config_only"
         cfg["world_size"] = args.world_size
         result = preflight(cfg, args.backend, inspect_images=not args.metadata_only)
+        result.update(world_size=args.world_size, admission=admission, runtime_verified=False, training_run=False)
     else:
         if args.pages < 1:
             parser.error("--pages must be positive")
