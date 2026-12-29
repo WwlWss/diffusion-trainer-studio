@@ -217,6 +217,8 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
             line = f"{variant} 档 · {row.get('visits')} 次（{cycle_text}）"
             if row.get("assets") is None:
                 line += " · 唯一资产/桶分布/放大与缩减统计 未核对"
+            elif row["assets"] == 0:
+                line += " · 唯一资产 0 · 该档没有展示"
             else:
                 dims = row.get("bucket_dims_assets") or {}
                 top = sorted(dims.items(), key=lambda item: (-item[1], item[0]))[:6]
@@ -225,9 +227,9 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
                     f" · 唯一资产 {row['assets']}\n"
                     f"  桶轴 {row.get('bucket_axis_min')}–{row.get('bucket_axis_max')} · 短边最小 "
                     f"{row.get('bucket_short_min')} · 宽高比最大 {row.get('bucket_aspect_max')} · "
-                    f"底面积比 {row.get('asset_area_ratio')}\n"
+                    f"桶面积/文件面积 {row.get('asset_area_ratio')}\n"
                     f"  桶分布（种类 {len(dims)}，前 {len(top)}）{dims_text}\n"
-                    f"  低档二次放大类：resize 增大资产 {row.get('asset_resized_gt_file')}（{row.get('visit_resized_gt_file')} 次）"
+                    f"  二次缩放后放大的资产 {row.get('asset_resized_gt_file')}（{row.get('visit_resized_gt_file')} 次）"
                     f"；桶尺寸改变资产 {row.get('asset_bucket_changed')}；面积缩减>10% 资产 "
                     f"{row.get('asset_area_lt90pct')}（{row.get('visit_area_lt90pct')} 次）"
                 )

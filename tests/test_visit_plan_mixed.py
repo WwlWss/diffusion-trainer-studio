@@ -222,6 +222,21 @@ class MixedContract(unittest.TestCase):
         self.assertIn("未核对", meta["mixed"]["note"])
         self.assertEqual(meta["root_variants"], {"high": "1536", "low": "1024", "other": "1024"})
 
+    def test_preflight_reports_an_unused_declared_variant(self):
+        path = make_mixed(self.root, name="one-used", records=[RECORDS[0], dict(RECORDS[0], cycle=2)],
+                          extra_manifest={"cycle_counts": [1, 1]})
+        cfg = mixed_config(path)
+        meta = preflight(cfg, "anima-finetune", inspect_images=False)["mixed"]["variants"]
+        full = preflight(cfg, "anima-finetune", inspect_images=True)["mixed"]["variants"]
+        self.assertEqual(set(meta), set(full))
+        self.assertEqual(full["1024"]["cycle_visits"], [1, 1])
+        self.assertEqual(meta["1536"], {"visits": 0, "cycle_visits": [0, 0], "assets": None})
+        row = full["1536"]
+        self.assertEqual((row["visits"], row["cycle_visits"], row["assets"]), (0, [0, 0], 0))
+        self.assertEqual(row["bucket_dims_assets"], {})
+        for key in ("file_aspect_max", "bucket_axis_min", "bucket_axis_max", "asset_area_ratio"):
+            self.assertIsNone(row[key])
+
     def test_mixed_configuration_requirements(self):
         for cfg, regex in (
             ({k: v for k, v in self.cfg.items() if k != "resolution"}, "explicit resolution"),
@@ -456,7 +471,7 @@ def config(path):
 
 def _native_mixed(root):
     """Real Anima dataset_util + strategies on synthetic two-version images (CPU, no weights)."""
-    import hashlib
+    import sys
     import torch
     from PIL import Image
     from tests.test_visit_plan_flip import _Tokenizer
@@ -618,11 +633,19 @@ def _native_mixed(root):
                                dataset_module=native, tokenizer=_Tokenizer())
         strategy_base.LatentsCachingStrategy._strategy = strategy_anima.AnimaLatentsCachingStrategy(False, 1, False)
         resumed.dataset.set_current_strategies()
+        resumed.dataset.new_cache_latents(Encoder(), acc)
+        count = sum(1 for _ in resumed.schedule.warm_indices(resumed.next_batch))
+        assert count and resumed.dataset.cache_stats["encoded"] == count
         loader = resumed.dataloader(acc)
         loader.collate_fn = _first_item
         actual = list(loader)
         assert [b["visit_batch"] for b in actual] == list(range(3, len(records)))
         assert [b["visit_ids"] for b in actual] == [b["visit_ids"] for b in expected[3:]]
+        for got, want in zip(actual, expected[3:]):
+            assert got["captions"] == want["captions"]
+            assert got["flippeds"] == want["flippeds"]
+            assert got["latents"] is not None and want["latents"] is not None
+            assert torch.equal(got["latents"], want["latents"])
         assert resumed.progress() == run.progress()
     finally:
         if resumed is not None:

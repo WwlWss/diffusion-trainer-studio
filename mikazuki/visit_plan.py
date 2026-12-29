@@ -379,17 +379,19 @@ class BucketSettings:
         return target, resized
 
 
-def _mixed_observe(mixed, variant, cycle, n_cycles, size, target, resized, is_new):
+def _mixed_counters(n_cycles):
+    """Include declared variants even if this particular plan never visits them."""
+    return dict(
+        visits=[0] * n_cycles, assets=0, bucket_assets=defaultdict(int), bucket_visits=defaultdict(int),
+        file_pixels_visits=0, bucket_pixels_visits=0, asset_file_pixels=0, asset_bucket_pixels=0,
+        asset_resized_gt_file=0, visit_resized_gt_file=0, asset_resized_changed=0, visit_resized_changed=0,
+        asset_bucket_changed=0, visit_bucket_changed=0, asset_area_lt90=0, visit_area_lt90=0,
+        asset_short_le128=0, visit_short_le128=0, asset_aspect_gt5=0, visit_aspect_gt5=0,
+        file_axis_min=None, file_axis_max=None, file_short_min=None, file_aspect_max=0.0)
+
+
+def _mixed_observe(m, cycle, size, target, resized, is_new):
     """Accumulate mixed-source preflight statistics while the schedule is built."""
-    m = mixed.get(variant)
-    if m is None:
-        m = mixed[variant] = dict(
-            visits=[0] * n_cycles, assets=0, bucket_assets=defaultdict(int), bucket_visits=defaultdict(int),
-            file_pixels_visits=0, bucket_pixels_visits=0, asset_file_pixels=0, asset_bucket_pixels=0,
-            asset_resized_gt_file=0, visit_resized_gt_file=0, asset_resized_changed=0, visit_resized_changed=0,
-            asset_bucket_changed=0, visit_bucket_changed=0, asset_area_lt90=0, visit_area_lt90=0,
-            asset_short_le128=0, visit_short_le128=0, asset_aspect_gt5=0, visit_aspect_gt5=0,
-            file_axis_min=None, file_axis_max=None, file_short_min=None, file_aspect_max=0.0)
     m['visits'][cycle - 1] += 1
     fw, fh = size
     bw, bh = target
@@ -451,7 +453,8 @@ def _mixed_finalise(mixed, buckets):
                 count for dims, count in dims_assets.items()
                 if max(int(x) for x in dims.split('x')) > max(buckets.resolution)),
             file_axis_min=m['file_axis_min'], file_axis_max=m['file_axis_max'],
-            file_short_min=m['file_short_min'], file_aspect_max=round(m['file_aspect_max'], 4),
+            file_short_min=m['file_short_min'],
+            file_aspect_max=round(m['file_aspect_max'], 4) if m['assets'] else None,
             asset_file_pixels=m['asset_file_pixels'], asset_bucket_pixels=m['asset_bucket_pixels'],
             visit_file_pixels=m['file_pixels_visits'], visit_bucket_pixels=m['bucket_pixels_visits'],
             asset_area_ratio=round(m['asset_bucket_pixels'] / m['asset_file_pixels'], 6) if m['asset_file_pixels'] else None,
@@ -568,7 +571,8 @@ class VisitSchedule:
             headers = HeaderIndex(cache_root(config), plan)
         sources = sha256()
         assets = {}
-        mixed = {} if plan.mixed else None
+        mixed = ({v: _mixed_counters(len(plan.cycle_counts)) for v in plan.variants}
+                 if plan.mixed else None)
         offset = 0
         for cycle, n in enumerate(plan.cycle_counts, 1):
             bins = defaultdict(lambda: array("Q"))
@@ -601,8 +605,7 @@ class VisitSchedule:
                 self._image_ids.append(asset)
                 bins[target].append(index)
                 if mixed is not None:
-                    _mixed_observe(mixed, plan.variant(v.root), cycle, len(plan.cycle_counts), size, target,
-                                   resized, is_new)
+                    _mixed_observe(mixed[plan.variant(v.root)], cycle, size, target, resized, is_new)
             # Compact bucket slices, with a single seeded permutation per cycle.
             keys = sorted(bins)
             groups = array("Q", (b << 40 | i for b, key in enumerate(keys) for i in range(0, len(bins[key]), self.width)))

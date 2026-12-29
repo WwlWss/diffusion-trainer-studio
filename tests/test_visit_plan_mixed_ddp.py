@@ -1,12 +1,13 @@
 """Two-rank Gloo verification for mixed-source Visit Plans (v1 single source first).
 
-CPU-only synthetic data and a stub Accelerator; no model weights or GPU.
+CPU-only synthetic data, real Accelerate/DDP and a one-weight model. No downloads.
 Each phase logs every stage per rank; a rank timeout or non-zero exit stops the
 runner and reports the first missing stage and both rank logs.
 """
 from __future__ import annotations
 
 from collections import Counter
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ RANK_TIMEOUT = int(os.environ.get("MIXED_DDP_RANK_TIMEOUT", "240"))
 def _write(path, records, manifest):
     raw = b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode() for r in records)
     (path / "visits.jsonl").write_bytes(raw)
-    manifest["visits_sha256"] = __import__("hashlib").sha256(raw).hexdigest()
+    manifest["visits_sha256"] = sha256(raw).hexdigest()
     dst = path / "plan.json"
     dst.write_text(json.dumps(manifest), encoding="utf-8")
     return dst
@@ -66,7 +67,11 @@ def make_fixture(root, kind):
     for (name, image), ((w, h), colour) in PICTURES.items():
         if name not in names:
             continue
-        Image.new("RGB", (w, h), colour).save(base / name / image)
+        # The sign of the red channel identifies the source. Its slope checks
+        # the actual flipped tensor independently of the returned flip flag.
+        sample = Image.new("RGB", (w, h), colour)
+        sample.paste((colour[0] + 40, *colour[1:]), (w // 2, 0, w, h))
+        sample.save(base / name / image)
         (base / name / image).with_suffix(".txt").write_text("WRONG TEXT", encoding="utf-8")
     if kind == "mixed":
         manifest = dict(format="dts.visit_plan", version=2, source_variant="mixed",
@@ -88,56 +93,12 @@ def config(path, root):
                 visit_latent_cache_dir=str(root / "cache"), output_dir=str(root / "out"))
 
 
-def _log(path, stage, msg=""):
+def _log(path, stage, *parts):
+    msg = " ".join(parts)
     line = "%s %s %s" % (time.strftime("%H:%M:%S"), stage, msg)
     with open(path, "a", encoding="utf-8") as f:
         f.write(line.rstrip() + "\n")
     print(line, flush=True)
-
-
-class GradState:
-    def __init__(self):
-        self.sync_gradients = False
-
-    def _set_sync_gradients(self, value):
-        self.sync_gradients = value
-
-
-class StubAccelerator:
-    """Only the surface VisitRuntime uses; trainer state files are synthetic."""
-
-    def __init__(self, rank, log_path):
-        import torch
-        self.num_processes = 2
-        self.process_index = rank
-        self.device = torch.device("cpu")
-        self.gradient_accumulation_steps = 2
-        self.gradient_state = GradState()
-        self.optimizer_step_was_skipped = False
-        self._models = [object()]
-        self._optimizers = [object()]
-        self._schedulers = [object()]
-        self.scaler = object()
-        self._log = log_path
-        self._rank = rank
-
-    @property
-    def sync_gradients(self):
-        return self.gradient_state.sync_gradients
-
-    def save_state(self, name):
-        folder = Path(name)
-        folder.mkdir(parents=True, exist_ok=True)
-        if self._rank == 0:
-            for item in ("model.safetensors", "optimizer.bin", "scheduler.bin", "scaler.pt"):
-                (folder / item).write_bytes(b"demo")
-        (folder / ("random_states_%d.pkl" % self._rank)).write_bytes(b"demo")
-
-    def wait_for_everyone(self):
-        pass
-
-    def free_memory(self):
-        pass
 
 
 def rank_main(rank, root, kind, phase, tree):
@@ -145,7 +106,7 @@ def rank_main(rank, root, kind, phase, tree):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2",
                       MASTER_ADDR="127.0.0.1", MASTER_PORT="29527", OMP_NUM_THREADS="1",
-                      MKL_NUM_THREADS="1", ACCELERATE_USE_CPU="true")
+                      MKL_NUM_THREADS="1", USE_LIBUV="0", ACCELERATE_USE_CPU="true")
     _log(log_path, "stage", "1-env")
     import torch
     import torch.distributed as dist
@@ -158,7 +119,9 @@ def rank_main(rank, root, kind, phase, tree):
     try:
         sys.path.insert(0, str(tree))
         sys.path.insert(0, str(REPO))
-        from library import dataset as native, strategy_anima, strategy_base
+        from accelerate import Accelerator
+        from library import accelerator_setup, dataset as native, strategy_anima, strategy_base
+        accelerator_setup.HIGH_VRAM = True
         from tests.test_visit_plan_flip import _Tokenizer
         from mikazuki.visit_plan import fingerprint
         from mikazuki.visit_plan_runtime import VisitRuntime
@@ -187,32 +150,39 @@ def rank_main(rank, root, kind, phase, tree):
         strategy_base.LatentsCachingStrategy._strategy = strategy_anima.AnimaLatentsCachingStrategy(True, 1, False)
         runtime.dataset.set_current_strategies()
         _log(log_path, "stage", "5-strategies")
-        acc = StubAccelerator(rank, log_path)
+        acc = Accelerator(cpu=True, gradient_accumulation_steps=ns.gradient_accumulation_steps)
+        runtime.verify_ranks(acc)
+        model = torch.nn.Linear(1, 1, bias=False)
+        model.weight.data.fill_(1.0)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+        scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.9)
+        model, opt, scheduler = acc.prepare(model, opt, scheduler)
+        assert isinstance(model, torch.nn.parallel.DistributedDataParallel), type(model)
+        scheduler.split_batches = True
+        torch.manual_seed(700 + rank)
         runtime.dataset.new_cache_latents(Encoder(), acc)
         stats1 = dict(runtime.dataset.cache_stats)
         runtime.dataset.new_cache_latents(Encoder(), acc)
         stats2 = dict(runtime.dataset.cache_stats)
         _log(log_path, "stage", "6-cache", "first=%s second=%s" % (stats1, stats2))
-        assets = runtime.schedule.assets
-        if runtime.next_batch == 0:
-            assert stats1["assets"] == assets, stats1
-            assert stats1["encoded"] == assets and stats1["invalid"] == 0, stats1
-            assert stats2 == dict(assets=assets, hits=assets, encoded=0, invalid=0), stats2
-
-        model = torch.nn.Linear(1, 1, bias=False)
-        model.weight.data.fill_(1.0)
-        opt = torch.optim.SGD(model.parameters(), lr=0.01)
-        model_file = base / ("model_step1_rank%d.pt" % rank)
+        begin = runtime.next_batch
+        remaining = sum(1 for _ in runtime.schedule.warm_indices(begin))
+        assert remaining > 0
+        hits = dict(assets=remaining, hits=remaining, encoded=0, invalid=0)
+        assert stats2 == hits, stats2
         if phase == "restart":
-            model.load_state_dict(torch.load(model_file, weights_only=True))
-        torch.manual_seed(700 + rank)
+            assert stats1 == hits, stats1
+            acc.load_state(str(state_dir))
+        else:
+            assert begin == 0 and remaining == runtime.schedule.assets
+            assert stats1 == dict(assets=remaining, hits=0, encoded=remaining, invalid=0), stats1
         batches = []
         steps = []
         loader = runtime.dataloader(acc)
         _log(log_path, "stage", "7-loader")
         for batch in loader:
             number = batch["visit_batch"]
-            _, end, valid = runtime.schedule.window(number)
+            start, end, valid = runtime.schedule.window(number)
             local = runtime.schedule.local(number, rank)
             ids = [runtime.plan[i].id for i in local]
             valid_flag = batch["visit_valid"]
@@ -222,51 +192,54 @@ def rank_main(rank, root, kind, phase, tree):
             else:
                 assert ids == [] and batch["visit_ids"] == [None], (ids, batch["visit_ids"])
                 assert batch["loss_weights"].abs().sum().item() == 0
-            values = batch["latents"] if batch["latents"] is not None else batch["images"]
+            values = batch["latents"]
+            assert values is not None, "expected disk-cached latents"
             if valid_flag:
-                assert values is not None
                 idx = local[0]
                 visit = runtime.plan[idx]
                 bucket = runtime.schedule.buckets.select(*runtime.schedule.sizes[2 * idx:2 * idx + 2])[0]
-                if batch["latents"] is not None:
-                    assert tuple(values.shape[2:]) == (bucket[1] // 8, bucket[0] // 8), (values.shape, bucket)
-                else:
-                    assert tuple(values.shape[2:]) == (bucket[1], bucket[0]), (values.shape, bucket)
-                positive = bool(values[0, 0, 0, 0].item() > 0)
-                assert positive == (runtime.plan.variant(visit.root) == "1024"), (visit.id, positive)
+                assert tuple(values.shape[2:]) == (bucket[1] // 8, bucket[0] // 8), (values.shape, bucket)
+                left, right = values[0, 0, 0, [0, -1]].tolist()
+                assert (left > 0) == (runtime.plan.variant(visit.root) == "1024"), (visit.id, left)
                 flip_id = fingerprint(["anima-flip-v1", runtime.schedule.seed, visit.id])
-                assert batch["flippeds"] == [int(flip_id[:2], 16) < 128], batch["flippeds"]
+                flip = int(flip_id[:2], 16) < 128
+                assert batch["flippeds"] == [flip], batch["flippeds"]
+                assert left != right and (left > right) == flip, (visit.id, left, right, flip)
             values_ids = [float(i[0] * 10 + i[1]) if i else 500.0 for i in batch["visit_ids"]]
-            with runtime.accumulate(acc, batch):
+            with runtime.accumulate(acc, batch, model):
                 pred = model(torch.tensor(values_ids, dtype=torch.float32).reshape(-1, 1)).reshape(-1)
-                loss = runtime.loss(pred, batch)
-                (loss / runtime.schedule.accumulation).backward()
+                acc.backward(runtime.loss(pred, batch))
                 if acc.sync_gradients:
-                    grad = model.weight.grad.item()
-                    opt.step()
-                    opt.zero_grad()
+                    grad = next(model.parameters()).grad.item()
+                opt.step()
+                scheduler.step()
+                opt.zero_grad()
             if acc.sync_gradients:
-                start, _, window_valid = runtime.schedule.window(number)
-                local_x = []
-                for b in range(start, end):
-                    local_x.extend([float(i[0] * 10 + i[1]) for i in
-                                    [runtime.plan[x].id for x in runtime.schedule.local(b, rank)]])
-                expect_grad = runtime.world_size * sum(local_x) / window_valid
-                assert abs(grad - expect_grad) < 1e-4, (grad, expect_grad)
+                schedule = runtime.schedule
+                indices = schedule.order[schedule.starts[start]:schedule.starts[end]]
+                window_ids = [runtime.plan[i].id for i in indices]
+                # Every rank must see the global mean, including empty local tails.
+                assert len(window_ids) == valid > 0
+                target = sum(c * 10 + p for c, p in window_ids) / valid
+                assert abs(grad - target) < 1e-5, (rank, grad, target)
                 step = runtime.commit(batch, acc)
-                steps.append(dict(step=step, grad=grad, weight=model.weight.item(), batch_end=end))
-                if step == 1:
+                assert scheduler.state_dict()["last_epoch"] == step
+                steps.append(dict(step=step, grad=grad, target=target, weight=next(model.parameters()).item(),
+                                  lr=scheduler.get_last_lr(), batch_end=end, rng=torch.rand(1).item()))
+                if phase == "continuous" and step == 1:
                     runtime.save_state(acc, state_dir)
-                    torch.save(model.state_dict(), model_file)
                 _log(log_path, "stage", "step", "step=%d grad=%.6f" % (step, grad))
             batches.append(dict(batch=number, ids=batch["visit_ids"], captions=batch["captions"],
-                                valid=valid_flag, placeholder_ids=batch["visit_ids"]))
+                                valid=valid_flag, flipped=batch["flippeds"],
+                                latent_sha256=sha256(values.detach().cpu().numpy().tobytes()).hexdigest()))
+        assert runtime.finished and runtime.global_step == runtime.schedule.steps
         result = dict(kind=kind, phase=phase, rank=rank, batches=batches, steps=steps,
-                      stats1=stats1, stats2=stats2, next_batch=runtime.next_batch,
+                      stats1=stats1, stats2=stats2, begin=begin, next_batch=runtime.next_batch,
                       finished=runtime.finished, total_batches=runtime.total_batches)
         (log_path.parent / ("rank%d.json" % rank)).write_text(json.dumps(result), encoding="utf-8")
         _log(log_path, "stage", "8-finished", "batches=%d steps=%d" % (len(batches), len(steps)))
         runtime.plan.close()
+        acc.free_memory()
     finally:
         try:
             dist.destroy_process_group()
@@ -316,7 +289,7 @@ def _phase_stage(path):
     last = ""
     try:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if " stage " in line:
+            if " stage " in line and " stage 9-destroyed" not in line:
                 last = line.split(" stage ", 1)[1]
     except Exception:
         pass
@@ -333,7 +306,7 @@ def _tail(path, n=3):
 
 def run(root):
     from mikazuki.anima_runtime import materialize_anima_runtime_tree
-    root = Path(root)
+    root = Path(root).resolve()
     tree = materialize_anima_runtime_tree(("visit_plan",), source_dir=REPO / "sd-scripts",
                                           cache_root=root / "trainer-cache")
     for kind in ("v1", "mixed"):
@@ -354,25 +327,36 @@ def run(root):
                         print("--- %s/%s rank%d.%s tail ---" % (kind, phase, r, suffix))
                         print(_tail(root / kind / phase / ("rank%d.%s" % (r, suffix)), 8))
                 return 2 if timed_out else 1
-    # compare continuous and restart results
-    for kind in ("v1", "mixed"):
+    # Compare against the independent fixture and the saved boundary, never a
+    # boundary inferred from the restarted loader itself.
+    for kind, fixture in (("v1", V1_RECORDS), ("mixed", MIXED_RECORDS)):
+        seen = Counter()
+        per_rank = []
+        placeholders = 0
         for rank in (0, 1):
             cont = json.loads((root / kind / "continuous" / ("rank%d.json" % rank)).read_text(encoding="utf-8"))
             rest = json.loads((root / kind / "restart" / ("rank%d.json" % rank)).read_text(encoding="utf-8"))
-            resume_next = rest["batches"][0]["batch"] if rest["batches"] else cont["total_batches"]
-            expected = [b for b in cont["batches"] if b["batch"] >= resume_next]
-            assert [b["batch"] for b in rest["batches"]] == [b["batch"] for b in expected], (kind, rank)
-            assert [b["ids"] for b in rest["batches"]] == [b["ids"] for b in expected], (kind, rank)
-            assert [b["captions"] for b in rest["batches"]] == [b["captions"] for b in expected], (kind, rank)
-            expected_steps = [s for s in cont["steps"] if s["step"] > 1]
-            assert [(s["step"], round(s["grad"], 6)) for s in rest["steps"]] == \
-                   [(s["step"], round(s["grad"], 6)) for s in expected_steps], (kind, rank)
-            assert rest["steps"][-1]["weight"] == cont["steps"][-1]["weight"], (kind, rank)
+            boundary = cont["steps"][0]["batch_end"]
+            assert cont["begin"] == 0 and rest["begin"] == boundary < cont["total_batches"]
+            assert cont["finished"] and rest["finished"]
+            assert len(cont["batches"]) == cont["total_batches"]
+            assert rest["batches"] == cont["batches"][boundary:], (kind, rank, "batch mismatch")
+            assert rest["steps"] == cont["steps"][1:], (kind, rank, "update mismatch")
+            for b in cont["batches"]:
+                if b["valid"]:
+                    seen.update((tuple(i), caption) for i, caption in zip(b["ids"], b["captions"]))
+                else:
+                    placeholders += 1
+            per_rank.append([{k: v for k, v in s.items() if k != "rng"} for s in cont["steps"]])
             summary[f"{kind}|rank{rank}"] = dict(continuous_batches=len(cont["batches"]),
                                                  restart_batches=len(rest["batches"]),
                                                  steps=[s["step"] for s in cont["steps"]],
                                                  placeholder_batches=sum(1 for b in cont["batches"] if not b["valid"]),
                                                  cache_first=cont["stats1"], cache_second=cont["stats2"])
+        assert placeholders > 0, (kind, "fixture must exercise empty rank tails")
+        assert per_rank[0] == per_rank[1], (kind, "unsynchronised updates", per_rank)
+        expected = Counter(((r["cycle"], r["pos"]), r["caption"]) for r in fixture)
+        assert seen == expected, (kind, seen - expected, expected - seen)
     (root / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
     print("mixed DDP checks passed", json.dumps(summary, sort_keys=True), flush=True)
     return 0

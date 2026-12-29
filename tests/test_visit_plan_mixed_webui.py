@@ -83,6 +83,8 @@ class MixedWebUI(unittest.TestCase):
             self.assertIn("根版本", report["summary"])
             self.assertIn("1024 档", report["summary"])
             self.assertIn("1536 档", report["summary"])
+            self.assertNotIn("低档二次放大类", report["summary"])
+            self.assertEqual(report["summary"].count("桶面积/文件面积"), 2)
             # Export toml is the same config used by preview and preflight.
             self.assertEqual(exported["toml"], preview["toml"])
             self.assertIn("visit_plan_config", exported["toml"])
