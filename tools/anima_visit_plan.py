@@ -12,6 +12,7 @@ import runpy
 import sys
 from types import SimpleNamespace
 
+from mikazuki.anima_conditioning.contract import validate_legacy_config
 from mikazuki.anima_runtime import materialize_anima_runtime_tree, requested_runtime_features
 
 
@@ -23,14 +24,18 @@ def runtime_features(argv: list[str]) -> tuple[str, ...]:
     parser.add_argument("--output_config", action="store_true")
     parser.add_argument("--train_qwen3_text_encoder", action="store_true")
     parser.add_argument("--parameter_policy_config")
+    parser.add_argument("--condition_type", "--condition-type")
     args, _ = parser.parse_known_args(argv)
     config = {}
     if getattr(args, "config_file", None) and not getattr(args, "output_config", False):
         import toml
 
         path = args.config_file
-        for key, value in toml.load(path if path.endswith(".toml") else path + ".toml").items():
+        raw = toml.load(path if path.endswith(".toml") else path + ".toml")
+        validate_legacy_config(raw)
+        for key, value in raw.items():
             if isinstance(value, dict):
+                validate_legacy_config(value)
                 config.update(value)
             else:
                 config[key] = value

@@ -960,7 +960,7 @@ def _resolve_parameter_ownership_pass(
     """
 
     canonical_policy = validate_parameter_policy(policy)
-    profile = get_model_component_profile(train_type)
+    profile = get_model_component_profile(train_type, condition_type=effective_config.get("condition_type", "legacy"))
     target = resolve_training_target_profile(train_type, effective_config)
 
     raw_descriptors = tuple(descriptors)

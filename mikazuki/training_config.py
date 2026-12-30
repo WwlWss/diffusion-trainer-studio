@@ -12,6 +12,7 @@ from typing import Literal, Optional
 from mikazuki.parameter_policy_admission import ComponentAdmission
 from mikazuki.diffsynth_standard import TRAIN_TYPES as DIFFSYNTH_TYPES, prepare_standard
 
+from mikazuki.anima_conditioning.contract import validate_legacy_config
 from mikazuki.anima_effective_config import prepare_anima_config, validate_post_override_anima_config
 from mikazuki.full_trainer_contract import normalize_validate_flux_full, normalize_validate_sdxl_full
 from mikazuki.sd3_resume_ui import normalize_sd3_training_duration, validate_sd3_resume_gpu_selection
@@ -226,6 +227,9 @@ def prepare_training_config(
     if selected_plan or "visit_plan_config" in config:
         normalize_dataset_source(config)
     overrides = config.get("__ui_custom_overrides")
+    if requested in {"anima-finetune", "anima-lora"}:
+        validate_legacy_config(config)
+        validate_legacy_config(overrides or {})
     if (requested == "anima-finetune" and config.get("parameter_policy_config")
             and isinstance(gpu_ids, (list, tuple)) and len(gpu_ids) > 1):
         # Legacy Anima page normalization removes these stale Flux/LoRA

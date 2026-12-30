@@ -30,6 +30,8 @@ def _component_row(component: dict) -> str:
         "dit.mlp": ("DiT MLP", "Anima DiT MLP 参数。"),
         "dit.modulation": ("DiT 调制层", "Anima AdaLN 调制参数。"),
         "dit.llm_adapter": ("LLM Adapter", "可选的 Anima LLM Adapter 桥接参数。"),
+        "dit.llm_adapter.query_proj": ("查询投影", "原生 token 词嵌入到六层 Adapter 的查询投影。"),
+        "dit.llm_adapter.source_proj": ("信息源投影", "冻结文本塔到六层 Adapter 的上下文投影。"),
         "dit.base_other": ("DiT 其他参数", "其余 Anima DiT embedding、输出层和外围参数。"),
         "qwen3": ("Qwen3", "启用联合训练时的 Qwen3 文本编码器参数。"),
     }.get(component_id)
@@ -101,10 +103,10 @@ def _optimizer_profile_branch(row: dict) -> str:
         branch += ".disabled()"
     return branch
 
-def parameter_policy_schema_fragment(train_type: str) -> str:
+def parameter_policy_schema_fragment(train_type: str, *, condition_type: str = "legacy") -> str:
     """Return the Parameter Policy editor as one Schemastery expression."""
 
-    metadata = parameter_policy_editor_metadata(train_type)
+    metadata = parameter_policy_editor_metadata(train_type, condition_type=condition_type)
     optimizer_types = [row["type"] for row in metadata["optimizer_types"]]
     optimizer_capabilities = list(metadata["optimizer_capabilities"])
     if not optimizer_types:

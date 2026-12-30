@@ -51,11 +51,11 @@ def _backend_train_type(train_type: str | None) -> str:
     return backend
 
 
-def parameter_policy_editor_metadata(train_type: str) -> dict[str, Any]:
+def parameter_policy_editor_metadata(train_type: str, *, condition_type: str = "legacy") -> dict[str, Any]:
     """Return deterministic editor metadata derived only from runtime registries."""
 
     backend = _backend_train_type(train_type)
-    profile = get_model_component_profile(backend)
+    profile = get_model_component_profile(backend, condition_type=condition_type)
 
     optimizer_types = []
     optimizer_capabilities = []
