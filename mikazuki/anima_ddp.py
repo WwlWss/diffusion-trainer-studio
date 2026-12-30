@@ -154,10 +154,14 @@ def bind(args, visit, accelerator):
         if visit.previous_component is not None:
             changed = [k for k, value in visit.component_config.items() if visit.previous_component.get(k) != value]
             _require(not changed, f"manifest does not match the current run: {changed}")
+    resuming = visit.previous_component is not None
     _agree("policy, execution and cache", [
         visit.component_config, visible, bool(getattr(args, "cache_latents", False)),
         visit.dataset.cache_to_disk, str(visit.dataset.cache_dir) if visit.dataset.cache_to_disk else None,
+        resuming, getattr(args, "seed", None),
     ])
+    if resuming:
+        _agree("resume inventory", visit.resume_inventory_sha256)
 
 
 def bind_encoders(visit, accelerator, qwen, vae, tokenizer, weight_dtype):
@@ -287,6 +291,12 @@ def after_resume(args, visit, accelerator, session, optimizer, lr_scheduler, *, 
         from .anima_ddp_state import verify_restored_rng
         with stage(accelerator, "restore RNG"):
             verify_restored_rng(accelerator, args.resume)
+    elif getattr(args, "seed", None) is not None:
+        # Keep initialization, bucket order and flip policy common. Separate
+        # diffusion noise and timestep streams only after DDP has synchronized
+        # the model. Never reseed a restored checkpoint, including older ones.
+        from accelerate.utils import set_seed
+        set_seed((args.seed + accelerator.process_index) % (2**32))
     accelerator.print(f"[Anima DDP] W={visit.world_size} step={visit.global_step} "
                       f"group LR (before Muon shape scaling)={session.component_lr_logs(lr_scheduler)}")
 

@@ -92,6 +92,17 @@ def anima_ddp_blockers(
     issues = component_runtime_boolean_type_blockers(cfg, train_type=train_type)
     issues.extend(_accelerate_blockers(cfg))
     issues.extend(_schedule_blockers(cfg))
+    # TOML defaults injected into argparse can bypass parser choices and types.
+    seed = cfg.get("seed")
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+        issues.append("Anima Component DDP 的 seed 必须是 0 到 4294967295 之间的整数。")
+    loss_type = cfg.get("loss_type", "l2")
+    if loss_type not in ("l1", "l2", "huber", "smooth_l1"):
+        issues.append("Anima Component DDP 的 loss_type 必须是 l1、l2、huber 或 smooth_l1。")
+    # The pinned Anima loop passes no diffusion scheduler to the Huber
+    # threshold helper. Its parser default ("snr") also needs a scheduler.
+    if loss_type in ("huber", "smooth_l1") and cfg.get("huber_schedule", "snr") != "constant":
+        issues.append('Anima Component DDP 使用 huber 或 smooth_l1 时，请显式设置 huber_schedule="constant"。')
     for key in ("ddp_static_graph", "ddp_gradient_as_bucket_view", "bucket_no_upscale"):
         try:
             strict_component_runtime_bool(cfg.get(key), field=key)

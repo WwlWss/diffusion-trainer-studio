@@ -210,6 +210,18 @@ does not scale the learning rate. See the [walkthrough and CLI](visit-plan.md#an
   each rank before wrapping, after preparation and after loading. Each Parameter
   belongs to one child optimizer group on **each** rank. The scheduler counts
   successful global updates, including short final windows.
+* For a fresh run, an explicit seed from 0 through 4294967295 controls shared
+  initialization, scheduling and flips. After DDP synchronization the training
+  stream on each rank uses `(seed + rank) % 2**32`. Resume restores the saved
+  streams, even when an older checkpoint contains identical streams. All ranks
+  must load the same verified files. Identical copies at different paths work.
+* Use `l2` (default) or `l1`. Both `huber` and `smooth_l1` require an explicit
+  `huber_schedule="constant"`. The pinned Anima threshold helper has no noise
+  scheduler for the default `snr` or for `exponential`.
+* Each successful update logs the global mean loss over its real visits.
+  The metric retains per-sample weights and masks and excludes padding and
+  backward scaling. The progress and epoch averages weight each window by
+  its real visit count and start fresh on each invocation, including resume.
 * For a short diagnostic, set `DTS_ANIMA_DDP_DIAGNOSTIC_STEPS=1,2,4` in the
   launcher environment. Each rank logs the global pre-clip norm and samples the
   first 4,096 elements (or fewer) of the first parameter in each LR group. The

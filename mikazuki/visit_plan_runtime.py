@@ -480,6 +480,9 @@ class VisitRuntime:
         inventory = data.pop("state_files", None)
         _require(inventory and inventory == _state_inventory(folder), "incomplete trainer state")
         self._check_saved_files(inventory)
+        # Do not include a resume path in the next portable snapshot. Compare
+        # the verified files independently of where each process found them.
+        self.resume_inventory_sha256 = fingerprint(inventory)
         for key in ("consumed_windows", "global_step", "next_batch"):
             _require(type(data.get(key)) is int, f"invalid state field {key}")
             setattr(self, key, data[key])

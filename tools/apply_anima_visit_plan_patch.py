@@ -156,9 +156,54 @@ def _component_ddp(text: str) -> str:
             accelerator.end_training()
             return
         window_finite = torch.ones((), dtype=torch.bool, device=accelerator.device)
+        window_sum = torch.zeros((), dtype=torch.float64, device=accelerator.device)
+        logged_total, logged_count = 0.0, 0
 
 ''' + anchor, "Anima DDP restored ownership")
 
+    # Observe the objective before DDP/accumulation compensation. Do not
+    # average rank means or count a padding forward as a real sample.
+    text = replace_once(
+        text, "                loss = visit.loss(loss, batch)\n",
+        '''                if component_ddp and batch["visit_valid"]:
+                    window_sum.add_(loss.detach().sum(dtype=torch.float64))
+                loss = visit.loss(loss, batch)
+''', "Anima DDP local metric",
+    )
+    text = replace_once(
+        text, "            current_loss = loss.detach().item()\n",
+        '''            if component_ddp:
+                if not accelerator.sync_gradients:
+                    continue
+                torch.distributed.all_reduce(window_sum)
+                window_count = visit.schedule.window(batch["visit_batch"])[2]
+                window_value = window_sum.item()
+                window_sum.zero_()
+                current_loss = window_value / window_count
+                logged_total += window_value
+                logged_count += window_count
+            else:
+                current_loss = loss.detach().item()
+''', "Anima DDP global metric",
+    )
+    # A short final window contributes only its real samples to the
+    # running average. As upstream, this log covers the current invocation.
+    text = replace_once(
+        text, "            loss_recorder.add(epoch=epoch, step=step, loss=current_loss)\n",
+        "            loss_recorder.add(epoch=epoch, step=global_step if component_ddp else step, loss=current_loss)\n",
+        "Anima DDP successful update index",
+    )
+    text = replace_once(
+        text, "            avr_loss: float = loss_recorder.moving_average\n",
+        "            avr_loss: float = logged_total / logged_count if component_ddp else loss_recorder.moving_average\n",
+        "Anima DDP weighted running metric",
+    )
+    text = replace_once(
+        text, '            logs = {"loss/epoch": loss_recorder.moving_average, "epoch": epoch + 1}\n',
+        '''            epoch_loss = logged_total / logged_count if component_ddp else loss_recorder.moving_average
+            logs = {"loss/epoch": epoch_loss, "epoch": epoch + 1}
+''', "Anima DDP weighted epoch metric",
+    )
     # Preserve upstream NaN recovery for legacy jobs. Here an invalid input
     # or microbatch must abort the entire window before any child can step.
     for name in ("latents", "noisy_model_input"):
