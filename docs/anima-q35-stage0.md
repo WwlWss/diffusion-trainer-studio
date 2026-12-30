@@ -99,9 +99,11 @@ stage forward --adapter "$P/student" --base-id "$BASE_ID" --native "$P/native" -
 `--stop-after 4` 可在原 8 步预算的第 4 个完整更新后暂停。恢复时必须重新指定同一个初始 Adapter、相同参数和输入，新增 `--resume "$P/partial/step-000004"` 并把 `--out` 换为新目录，不要缩短 `--steps`。每个完整断点保存可训练参数、AdamW 一二阶矩、调度进度、随机流和下一组游标。变更模型、取层、分区、教师、探针、参数组、预算、代码或数值环境会拒绝精确续跑。跨阶段只转入导出权重。
 
 ```sh
-"$DTS_PY" -B -m unittest discover -s tests -p 'test_q35_*.py' -v
-"$Q35_PY" -B -m unittest tests.test_q35_encoder tests.test_q35_features -v
+"$DTS_PY" -B -m tools.run_anima_q35_tests dts
+"$Q35_PY" -B -m tools.run_anima_q35_tests q35
 "$DTS_PY" -B -m tools.anima_q35_validate --self-test --out "$P/zero-b-check"
 ```
+
+[Stage 0 专项 CI](../.github/workflows/anima-q35-stage0.yml) 在 Windows 和 Ubuntu 上分别运行前两条命令。DTS 环境发现全部专项测试，仅允许跳过需要新版 Transformers 的两项 `HFSmall`。独立环境完整运行编码器和特征测试，包含这两项，禁止跳过。每个平台的基线为 61 项和 28 项通过，按日志中的 `Q35 PASS` 测试全名去重后共 63 项。两套环境均使用合成样本，无需下载模型权重。
 
 CPU 合成回归使用原六层及缩窄图像通道的 40 层主干，包含独立进程重启。隔离环境另跑真正的随机小型 Qwen3.5 类与 4B meta 结构。不能替代预训练模型、完整显存峰值、真实图像盲评或多机多卡验证。

@@ -1,0 +1,84 @@
+name: Anima Qwen3.5 Stage 0
+
+on:
+  pull_request:
+    paths: &stage0
+      - ".github/workflows/anima-q35-stage0.yml"
+      - "mikazuki/anima_conditioning/**"
+      - "mikazuki/anima_*"
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/parameter_policy*.py"
+      - "mikazuki/parameter_routing.py"
+      - "mikazuki/training_config.py"
+      - "mikazuki/visit_plan*.py"
+      - "tools/anima_*.py"
+      - "tools/apply_anima_*.py"
+      - "tools/run_anima_q35_tests.py"
+      - "tests/test_q35_*.py"
+      - "docs/anima-q35-*.md"
+      - "requirements.txt"
+      - ".gitmodules"
+      - "sd-scripts"
+  push:
+    branches: [main]
+    paths: *stage0
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anima-q35-stage0-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    name: Stage 0 (${{ matrix.os }}, ${{ matrix.runtime }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        runtime: [dts, q35]
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      HF_HUB_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      PYTHONUTF8: "1"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      WANDB_MODE: disabled
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: ${{ matrix.runtime == 'dts' }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Install CPU PyTorch for DTS
+        if: matrix.runtime == 'dts'
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.0 torchvision==0.22.0
+      - name: Install DTS dependencies
+        if: matrix.runtime == 'dts'
+        run: >-
+          python -m pip install
+          accelerate==1.6.0 transformers==4.54.1 diffusers==0.32.1 einops==0.7.0
+          huggingface-hub==0.34.3 imagesize==1.4.1 numpy==1.26.4 opencv-python-headless==4.10.0.84
+          pillow==10.4.0 protobuf==3.20.3 rich==14.1.0 safetensors==0.4.5 scipy==1.17.1
+          sentencepiece==0.2.1 tokenizers==0.21.4 toml==0.10.2 voluptuous==0.15.2 ftfy==6.3.1
+      - name: Install CPU PyTorch for Qwen3.5
+        if: matrix.runtime == 'q35'
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+      - name: Install isolated Qwen3.5 dependencies
+        if: matrix.runtime == 'q35'
+        run: >-
+          python -m pip install numpy==1.26.4 transformers==5.17.0 huggingface-hub==1.12.1
+          tokenizers==0.23.3 safetensors==0.8.0
+      - name: Verify package compatibility
+        run: python -m pip check
+      - name: Run offline tests and enforce execution coverage
+        run: python -B -m tools.run_anima_q35_tests ${{ matrix.runtime }}
