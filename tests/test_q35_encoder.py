@@ -195,6 +195,66 @@ class Snapshot(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing text"):
             self.load()
 
+    @staticmethod
+    def added(content, special):
+        return dict(content=content, single_word=False, lstrip=False, rstrip=False, normalized=False,
+                    special=special)
+
+    def configured(self, extra):
+        cfg = json.loads((self.model / "config.json").read_text())
+        (self.model / "tokenizer_config.json").write_text(json.dumps(
+            dict(eos_token="<e>", added_tokens_decoder=extra)))
+        return qwen_loader._tokenizer(self.model, cfg, cfg["text_config"])
+
+    def test_config_only_suffix_preserves_ids_and_special_flags(self):
+        base = tokenizer()
+        n = base.get_vocab_size()
+        tok, policy = self.configured({str(n + 1): self.added("<audio>", True),
+                                       str(n): self.added("<think>", False)})
+        self.assertEqual(tok.encode("a<think><audio>", add_special_tokens=False).ids,
+                         [base.token_to_id("a"), n, n + 1])
+        self.assertEqual(set(policy["reserved_ids"]), {0, 1, n + 1})
+        self.assertEqual(policy["eos_token_id"], 0)
+        for text, token in base.get_vocab().items():
+            self.assertEqual(tok.token_to_id(text), token)
+
+    def test_instruct_eos_only_for_the_explicit_known_pair(self):
+        # Model the two real special IDs without allocating the full vocabulary.
+        ids = {"<|im_end|>": 248046, "<|endoftext|>": 248044}
+        tokens = {v: k for k, v in ids.items()}
+        tokenizer_stub = SimpleNamespace(
+            no_padding=lambda: None, no_truncation=lambda: None, token_to_id=ids.get, id_to_token=tokens.get,
+            get_added_tokens_decoder=lambda: {n: SimpleNamespace(special=True) for n in tokens})
+        text = dict(vocab_size=248320, eos_token_id=248044)
+        tc = dict(eos_token="<|im_end|>", pad_token="<|endoftext|>")
+        (self.model / "tokenizer_config.json").write_text(json.dumps(tc))
+        with patch("tokenizers.Tokenizer", SimpleNamespace(from_file=lambda _: tokenizer_stub)):
+            def load(encoder_id, **overrides):
+                return qwen_loader._tokenizer(self.model, {}, dict(text, **overrides), encoder_id=encoder_id)[1]
+            base, instruct = qwen_loader.ENCODERS
+            policy = load(instruct)
+            self.assertEqual(policy["eos_token_id"], 248046)
+            self.assertEqual(policy["model_eos_token_id"], 248044)
+            self.assertEqual(policy["pad_token_id"], 248044)
+            self.assertEqual(policy["reserved_ids"], [248044, 248046])
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                load(base)
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                load(instruct, eos_token_id=248045)
+            (self.model / "special_tokens_map.json").write_text(json.dumps(dict(eos_token="<|endoftext|>")))
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                load(instruct)
+
+    def test_malformed_config_only_suffix_rejected(self):
+        n = tokenizer().get_vocab_size()
+        normal, special = self.added("<think>", False), self.added("<audio>", True)
+        for extra in ({str(n + 1): normal}, {str(n): self.added("a", False)},
+                      {"0": self.added("<e>", False)}, {"01": special},
+                      {str(n): dict(normal, lstrip=1)}, {str(n): normal, str(n+1): normal},
+                      {"0": special}, {"248320": special}, {str(n): {"content": "<bad>"}}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.configured(extra)
+
     def test_contradictory_tokenizer_and_preflight(self):
         (self.model / "tokenizer_config.json").write_text(json.dumps(dict(eos_token="<unk>")))
         with self.assertRaisesRegex(ValueError, "ambiguous"):

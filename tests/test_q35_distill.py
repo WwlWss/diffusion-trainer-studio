@@ -48,7 +48,7 @@ def fixture(root, model):
     for i, r in enumerate(rows):
         n = 2 + i % 3 if r["caption"] else 1
         m = 1 + i % 2 if r["caption"] else 1
-        new[r["key"]] = dict(ids=torch.tensor([1]*(n-1) + [2]), e=torch.randn(n, 2560),
+        new[r["key"]] = dict(ids=torch.tensor([10 + i]*(n-1) + [2]), e=torch.randn(n, 2560),
                              h=torch.randn(n, 2560), offsets=torch.full((n, 2), -1), truncated=False)
         x = torch.randn(m, 1024)
         with torch.no_grad():

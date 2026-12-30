@@ -129,17 +129,35 @@ def _compare(pred, ref=None):
     return {k: _metrics(s[k], t[k]) for k in s}
 
 
+def _positions(height, width):
+    """Centers of up to sixteen cells in the single-frame row-major patch grid."""
+    if min(height, width) < 1:
+        raise ValueError("empty patch grid")
+    count = min(16, height * width)
+    rows = min(height, max(4, (count + width - 1) // width))
+    base, extra = divmod(count, rows)
+    result = []
+    for i in range(rows):
+        y = (2 * i + 1) * height // (2 * rows)
+        cols = base + int(i < extra)
+        result.extend(y * width + (2 * j + 1) * width // (2 * cols) for j in range(cols))
+    return result
+
+
 def _predict(trainer, model, x, t, padding, condition, *, teacher):
     # Read the same image positions at each selected original layer. These
     # layer diagnostics follow the full path, unlike fixed-Z text-only probes.
     outputs = {}
+    height, width = (n // model.patch_spatial for n in x.shape[-2:])
+    positions = torch.tensor(_positions(height, width), device=x.device)
 
     def capture(number):
         def hook(module, inputs, y):
             if number in outputs or y.ndim != 3:
                 raise ValueError("unexpected cross-attention output")
-            step = max(y.size(1) // 16, 1)
-            outputs[number] = y[:, ::step][:, :16].float().clone()
+            if y.size(1) != height * width:
+                raise ValueError("cross-attention patch grid mismatch")
+            outputs[number] = y.index_select(1, positions).float().clone()
         return hook
 
     handles = [model.blocks[n - 1].cross_attn.register_forward_hook(capture(str(n))) for n in LAYERS]
@@ -180,7 +198,9 @@ def evaluate(trainer, model, native, teacher, approved, latents, *, seed):
                 prompts.append(case.peer)
         contexts = {p: _condition(native, p, device, dtype, teacher=False) for p in prompts}
         targets = {p: _condition(teacher, p, device, dtype, teacher=True) for p in prompts if case.trusted}
-        inputs = dict(key=key, geometry=metadata, latent=_tensor_id(z), noise=_tensor_id(noise),
+        grid = [n // model.patch_spatial for n in z.shape[-2:]]
+        inputs = dict(key=key, patch_grid_hw=grid, attention_positions=_positions(*grid),
+                      geometry=metadata, latent=_tensor_id(z), noise=_tensor_id(noise),
                       padding=_tensor_id(padding), shape_4d=list(z.shape), trusted=case.trusted, peer=case.peer)
         for sigma in SIGMAS:
             # DTS uniform flow at a fixed sigma, without input perturbation.

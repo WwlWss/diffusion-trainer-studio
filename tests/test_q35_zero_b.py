@@ -21,6 +21,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ZeroBTests(unittest.TestCase):
+    def test_spatial_coverage(self):
+        for h, w in [(64,64), (96,96), (52,76), (48,84), (76,52), (2,2), (3,5),
+                     (1,1), (2,7), (3,6), (1,96), (96,1), (90,2), (4,192)]:
+            positions = zero_b._positions(h, w)
+            self.assertEqual(len(positions), min(h*w, 16))
+            self.assertEqual(positions, sorted(set(positions)))
+            self.assertTrue(all(0 <= x < h*w for x in positions))
+            if min(h, w) >= 4:
+                self.assertEqual(len({x // w for x in positions}), 4)
+                self.assertEqual(len({x % w for x in positions}), 4)
+            if h*w <= 16:
+                self.assertEqual(positions, list(range(h*w)))
+        self.assertEqual({i % 64 for i in zero_b._positions(64, 64)}, {8, 24, 40, 56})
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -143,6 +157,8 @@ class ZeroBTests(unittest.TestCase):
             for row in rows:
                 self.assertEqual(row["shape_5d"], [1, 16, 1, 4, 4])
                 self.assertEqual(row["shape_4d"], [1, 16, 4, 4])
+                self.assertEqual(row["patch_grid_hw"], [2, 2])
+                self.assertEqual(row["attention_positions"], [0, 1, 2, 3])
                 self.assertGreater(row["fm_mse"], 0)
                 self.assertEqual("teacher_fm_mse" in row, key != "U")
                 for name in ("absolute", "minus_blank", "minus_peer"):

@@ -115,6 +115,41 @@ class Features(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "corrupt"):
             read_split(self.split)
 
+    def test_effective_prefix_overlap_across_shards(self):
+        # Different text tails are invisible after token 511.
+        self.rows[0]["caption"] = "a" * 511 + "b"
+        self.rows[3]["caption"] = "a" * 511 + "c"
+        self.prepare()
+
+        def truncate(batch):
+            for key, text in batch:
+                row = next(mock_encode([(key, text[:511])]))
+                yield dict(row, truncated=len(text) > 511)
+
+        with self.assertRaisesRegex(ValueError, "cross partitions"):
+            export_native(self.split, self.out, self.identity, truncate, shard_size=1)
+        self.assertFalse(self.out.exists())
+        # A previously generated archive with these IDs must also be rejected.
+        with patch("mikazuki.anima_conditioning.features._check_native_inputs"):
+            export_native(self.split, self.out, self.identity, truncate, shard_size=1)
+        with self.assertRaisesRegex(ValueError, "cross partitions"):
+            FeatureStore(self.out, "native", read_split(self.split))
+
+    def test_collapsed_trusted_pair_rejected(self):
+        self.rows[0].update(pair="p", caption="ab")
+        self.rows[1].update(pair="p", caption="cd")
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "contrast collapsed"):
+            export_native(self.split, self.out, self.identity, mock_encode)
+        self.assertFalse(self.out.exists())
+
+    def test_disabled_pair_and_repeated_visits_allowed(self):
+        self.rows[0].update(pair="p", caption="ab")
+        self.rows[1].update(pair="p", caption="cd", pair_trusted=False)
+        self.prepare()
+        export_native(self.split, self.out, self.identity, mock_encode)
+        FeatureStore(self.out, "native", read_split(self.split))
+
     def test_corrupt_tensor_and_index(self):
         self.prepare()
         def bad(batch):

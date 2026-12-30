@@ -254,6 +254,26 @@ def _summary(index, rows):
                 lengths=dict(Counter(str(i["length"]) for i in index.values())))
 
 
+def _check_native_inputs(split, refs, effective):
+    """Different strings may be identical *after* normalization or truncation."""
+    owners, contrasts = {}, {}
+    for row in split.rows:
+        key, part = row["key"], row["split"]
+        signature = effective[refs[key]]
+        if owners.setdefault(signature, part) != part:
+            raise ValueError(f"{key}: effective native token IDs cross partitions")
+        if "pair" in row and row["trusted"] and row.get("pair_trusted", True):
+            if contrasts.get(row["pair"]) == signature:
+                raise ValueError(f"{key}: trusted contrast collapsed to identical native token IDs")
+            contrasts[row["pair"]] = signature
+
+
+def _token_signature(ids):
+    if ids.dtype != torch.long or ids.ndim != 1 or not 1 <= ids.numel() <= 512:
+        raise ValueError("invalid native token sequence")
+    return sha256(ids.contiguous().numpy().tobytes()).digest()
+
+
 def export_native(split_path, out, identity, extract, *, shard_size=128, batch_size=8):
     return export_features(split_path, out, identity, extract, kind="native",
                            shard_size=shard_size, batch_size=batch_size)
@@ -265,7 +285,7 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
     split = read_split(split_path)
     texts, keys = _mapping(split, kind, identity)
     refs = list(texts)
-    hashes, index = {}, {}
+    hashes, index, effective = {}, {}, {}
     with publish(out) as dst:
         for start in range(0, len(refs), shard_size):
             group = refs[start:start + shard_size]
@@ -284,6 +304,8 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                         length = _validate(kind, ts, identity, text, truncated)
                     except ValueError as exc:
                         raise ValueError(f"{key}: {exc}") from exc
+                    if kind == "native":
+                        effective[ref] = _token_signature(ts["ids"])
                     tensors.update({ref + "." + k: v for k, v in ts.items()})
                     index[ref] = dict(ref=ref, file=filename, fields=sorted(ts),
                                       length=length, truncated=truncated)
@@ -294,6 +316,8 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                         index[ref]["truncation"] = flags
             save_file(tensors, str(dst / filename))
             hashes[filename] = digest(dst / filename)
+        if kind == "native":
+            _check_native_inputs(split, keys, effective)
         with (dst / "index.jsonl").open("x", encoding="utf8", newline="\n") as f:
             for key, ref in keys.items():
                 f.write(canonical(dict(key=key, **index[ref])) + "\n")
@@ -354,6 +378,17 @@ class FeatureStore:
             self.stamps[name] = path.stat()
             if path.is_symlink() or digest(path) != checksum:
                 raise ValueError("shard digest mismatch")
+
+        if kind == "native":
+            # Revalidate old archives too. Read only the small ID tensors, once per ref.
+            grouped, effective = defaultdict(list), {}
+            for ref, item in unique.items():
+                grouped[item["file"]].append(ref)
+            for name, refs in grouped.items():
+                with safe_open(str(self.root / name), framework="pt", device="cpu") as f:
+                    for ref in refs:
+                        effective[ref] = _token_signature(f.get_tensor(ref + ".ids"))
+            _check_native_inputs(split, keys, effective)
 
     def __getitem__(self, key):
         r = self.index[key]

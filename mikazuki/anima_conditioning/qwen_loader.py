@@ -106,7 +106,35 @@ def _load_weights(model, files, mapping, *, dtype, device, embedding_device):
     return model.eval().requires_grad_(False)
 
 
-def _tokenizer(root, config, text):
+def _merge_config_tokens(tok, decoder, vocab_size):
+    """Support a contiguous config-only suffix without repairing conflicting IDs."""
+    from tokenizers import AddedToken
+
+    flags = {"single_word", "lstrip", "rstrip", "normalized", "special"}
+    if not isinstance(decoder, dict) or any(
+            not key.isascii() or not key.isdecimal() or len(key) > 10 or str(int(key)) != key
+            for key in decoder):
+        raise ValueError("invalid added token IDs")
+    for raw in sorted(decoder, key=int):
+        index, spec = int(raw), decoder[raw]
+        if (index >= vocab_size or not isinstance(spec, dict) or set(spec) != flags | {"content"}
+                or not isinstance(spec["content"], str) or not spec["content"]
+                or any(type(spec[k]) is not bool for k in flags)):
+            raise ValueError("invalid added token definition")
+        text = spec["content"]
+        if tok.token_to_id(text) is None:
+            if index != tok.get_vocab_size(with_added_tokens=True) or tok.id_to_token(index) is not None:
+                raise ValueError("added token would overwrite or skip a tokenizer ID")
+            add = tok.add_special_tokens if spec["special"] else tok.add_tokens
+            if add([AddedToken(**spec)]) != 1:
+                raise ValueError("could not append configured token")
+        actual = tok.get_added_tokens_decoder().get(index)
+        if (tok.token_to_id(text) != index or tok.id_to_token(index) != text
+                or actual is None or any(getattr(actual, k) != v for k, v in spec.items())):
+            raise ValueError("tokenizer files disagree on added token ID or attributes")
+
+
+def _tokenizer(root, config, text, *, encoder_id=ENCODERS[0]):
     # tokenizer.json already contains the exact normalization and pre-tokenizer.
     # Do not instantiate AutoTokenizer, templates, a model repository processor
     # or a tokenizer selected by arbitrary code in the snapshot.
@@ -125,12 +153,8 @@ def _tokenizer(root, config, text):
             raise ValueError("unresolved configured special token")
         return index
 
+    _merge_config_tokens(tok, tc.get("added_tokens_decoder", {}), text["vocab_size"])
     reserved = {i for i, t in tok.get_added_tokens_decoder().items() if t.special}
-    for i, token in tc.get("added_tokens_decoder", {}).items():
-        if int(i) != resolve(token):
-            raise ValueError("tokenizer files disagree on added token ID")
-        if token.get("special"):
-            reserved.add(int(i))
     if (root / "added_tokens.json").is_file():
         if any(resolve(token) != index for token, index in _json(root / "added_tokens.json").items()):
             raise ValueError("inconsistent added token IDs")
@@ -143,8 +167,24 @@ def _tokenizer(root, config, text):
     for doc in (config, text):
         reserved.update(v for k, v in doc.items() if k.endswith("_token_id") and type(v) is int)
 
+    # In the published non-Base snapshot the tokenizer terminates text with
+    # im_end while text_config uses endoftext. Accept just that exact split
+    # when the caller explicitly selected the non-Base encoder. No template.
+    separate_eos = (
+        encoder_id == "Qwen/Qwen3.5-4B"
+        and config.get("eos_token_id") is None
+        and type(text.get("eos_token_id")) is int and text["eos_token_id"] == 248044
+        and tc.get("eos_token") == "<|im_end|>" and tc.get("pad_token") == "<|endoftext|>"
+        and tok.token_to_id("<|endoftext|>") == 248044
+        and tok.token_to_id("<|im_end|>") == 248046
+        and all((t := tok.get_added_tokens_decoder().get(i)) is not None and t.special
+                for i in (248044, 248046))
+    )
+
     def fixed(kind, default=None):
         ids = [doc.get(kind + "_token_id") for doc in (text, config)]
+        if kind == "eos" and separate_eos:
+            ids = [248046]  # still check independently supplied special_tokens_map.json
         ids.extend(resolve(doc[kind + "_token"]) for doc in (tc, special) if doc.get(kind + "_token"))
         ids = [value for value in ids if value is not None]
         if not ids:
@@ -164,8 +204,11 @@ def _tokenizer(root, config, text):
         p.name.startswith(("tokenizer", "chat_template"))
         or p.name in ("added_tokens.json", "vocab.json", "merges.txt", "special_tokens_map.json", "generation_config.json")
     )]
-    return tok, dict(tokenizer_sha256=_group_hash(files), eos_token_id=eos, pad_token_id=pad,
-                     bos_token_id=bos, reserved_ids=sorted(reserved))
+    policy = dict(tokenizer_sha256=_group_hash(files), eos_token_id=eos, pad_token_id=pad,
+                  bos_token_id=bos, reserved_ids=sorted(reserved))
+    if separate_eos:
+        policy.update(model_eos_token_id=248044, eos_source="q35-instruct-tokenizer-v1")
+    return tok, policy
 
 
 def _make_model(text):
@@ -209,7 +252,7 @@ def local_tower(model, *, encoder_id, revision, device, embedding_device, dtype,
     if text.get("model_type") != "qwen3_5_text" or shape != (2560, 248320, 32):
         raise ValueError("expected the Qwen3.5-4B text configuration")
     files, mapping = _weight_files(root)
-    tokenizer, policy = _tokenizer(root, config, text)
+    tokenizer, policy = _tokenizer(root, config, text, encoder_id=encoder_id)
     tower = _make_model(text)
     import tokenizers
     import transformers
