@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 
 from mikazuki.anima_conditioning.features import (
-    FeatureStore, canonical, check_output, digest, export_native, fingerprint,
+    FeatureStore, canonical, check_output, digest, export_features, export_native, fingerprint,
     import_split, read_json, read_split, write_json,
 )
 
@@ -130,7 +130,7 @@ class Features(unittest.TestCase):
             export_native(self.split, self.out, self.identity, truncate, shard_size=1)
         self.assertFalse(self.out.exists())
         # A previously generated archive with these IDs must also be rejected.
-        with patch("mikazuki.anima_conditioning.features._check_native_inputs"):
+        with patch("mikazuki.anima_conditioning.features._check_effective_inputs"):
             export_native(self.split, self.out, self.identity, truncate, shard_size=1)
         with self.assertRaisesRegex(ValueError, "cross partitions"):
             FeatureStore(self.out, "native", read_split(self.split))
@@ -149,6 +149,68 @@ class Features(unittest.TestCase):
         self.prepare()
         export_native(self.split, self.out, self.identity, mock_encode)
         FeatureStore(self.out, "native", read_split(self.split))
+
+    def teacher_archive(self, duplicate):
+        def encode(batch):
+            for key, _ in batch:
+                # Identical T5 IDs can still have different Qwen3 context.
+                value = 1 if key in duplicate else {"a": 2, "b": 3, "d": 4, "blank": 5}[key]
+                yield dict(t5_ids=torch.tensor([2]), x=torch.zeros(1, 1024),
+                           c=torch.full((1, 1024), value, dtype=torch.bfloat16),
+                           offsets=torch.full((1, 2), -1), truncated=True,
+                           truncation={"qwen3": True, "t5": True})
+        export_features(self.split, self.out, {}, encode, kind="teacher", shard_size=1, batch_size=1)
+
+    def test_same_teacher_condition_crosses_shards_and_partitions(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "effective teacher conditions cross partitions"):
+            self.teacher_archive("ad")
+        self.assertFalse(self.out.exists())
+        # Recreate an older archive that predates the teacher check.
+        with patch("mikazuki.anima_conditioning.features._check_effective_inputs"):
+            self.teacher_archive("ad")
+        with self.assertRaisesRegex(ValueError, "effective teacher conditions cross partitions"):
+            FeatureStore(self.out, "teacher", read_split(self.split))
+
+    def test_same_teacher_condition_in_trusted_pair(self):
+        for row in self.rows[:2]:
+            row.update(pair="contrast")
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "contrast collapsed.*teacher"):
+            self.teacher_archive("ab")
+        self.assertFalse(self.out.exists())
+        with patch("mikazuki.anima_conditioning.features._check_effective_inputs"):
+            self.teacher_archive("ab")
+        with self.assertRaisesRegex(ValueError, "contrast collapsed.*teacher"):
+            FeatureStore(self.out, "teacher", read_split(self.split))
+
+    def test_distinct_condition_despite_same_t5_ids(self):
+        for row in self.rows[:2]:
+            row.update(pair="contrast")
+        self.prepare()
+        self.teacher_archive("")
+        store = FeatureStore(self.out, "teacher", read_split(self.split))
+        self.assertTrue(torch.equal(store["a"]["t5_ids"], store["b"]["t5_ids"]))
+        self.assertFalse(torch.equal(store["a"]["c"], store["b"]["c"]))
+
+    def test_ordinary_shared_teacher_and_disabled_pair(self):
+        self.rows[0].update(pair="contrast")
+        self.rows[1].update(pair="contrast", pair_trusted=False)
+        self.rows[3].update(trusted=False)
+        self.prepare()
+        self.teacher_archive("ab")
+        store = FeatureStore(self.out, "teacher", read_split(self.split))
+        self.assertNotIn("d", store.index)
+        self.assertEqual(store.index["a"]["ref"], store.index["c"]["ref"])
+
+    def test_teacher_signature_respects_zero_padding_and_precision(self):
+        from mikazuki.anima_conditioning.features import _teacher_signature
+        c = torch.ones(1, 1024, dtype=torch.bfloat16)
+        padded = torch.cat([c.float(), torch.full((1, 1024), -0.)])
+        self.assertEqual(_teacher_signature(c, 1), _teacher_signature(padded, 2))
+        self.assertTrue(padded[1].signbit().all())
+        padded[1, 1] = 1e-8
+        self.assertNotEqual(_teacher_signature(c, 1), _teacher_signature(padded, 2))
 
     def test_corrupt_tensor_and_index(self):
         self.prepare()

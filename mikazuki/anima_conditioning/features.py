@@ -254,18 +254,33 @@ def _summary(index, rows):
                 lengths=dict(Counter(str(i["length"]) for i in index.values())))
 
 
-def _check_native_inputs(split, refs, effective):
-    """Different strings may be identical *after* normalization or truncation."""
+def _check_effective_inputs(split, refs, effective, kind):
+    """Check each encoder independently. Only trusted rows have a teacher."""
+    label = "native token IDs" if kind == "native" else "teacher conditions"
     owners, contrasts = {}, {}
     for row in split.rows:
+        if kind == "teacher" and not row["trusted"]:
+            continue
         key, part = row["key"], row["split"]
         signature = effective[refs[key]]
         if owners.setdefault(signature, part) != part:
-            raise ValueError(f"{key}: effective native token IDs cross partitions")
+            raise ValueError(f"{key}: effective {label} cross partitions")
         if "pair" in row and row["trusted"] and row.get("pair_trusted", True):
             if contrasts.get(row["pair"]) == signature:
-                raise ValueError(f"{key}: trusted contrast collapsed to identical native token IDs")
+                what = "effective teacher conditions" if kind == "teacher" else label
+                raise ValueError(f"{key}: trusted contrast collapsed to identical {what}")
             contrasts[row["pair"]] = signature
+
+
+def _teacher_signature(c, length):
+    """Compare the final teacher C, not just the T5 IDs. No similarity threshold."""
+    if c.dtype not in (torch.float32, torch.float16, torch.bfloat16) or c.shape != (length, 1024):
+        raise ValueError("invalid teacher condition")
+    # Each C is right-padded with zeros to the same [512, 1024] in the DiT.
+    # Canonicalize signed zeros without mutating the archive, and omit the zero
+    # byte suffix instead of materializing 512 rows for every short prompt.
+    values = c.float().numpy() + 0.0
+    return sha256(values.tobytes().rstrip(b"\x00")).digest()
 
 
 def _token_signature(ids):
@@ -306,6 +321,8 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                         raise ValueError(f"{key}: {exc}") from exc
                     if kind == "native":
                         effective[ref] = _token_signature(ts["ids"])
+                    else:
+                        effective[ref] = _teacher_signature(ts["c"], length)
                     tensors.update({ref + "." + k: v for k, v in ts.items()})
                     index[ref] = dict(ref=ref, file=filename, fields=sorted(ts),
                                       length=length, truncated=truncated)
@@ -316,8 +333,7 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                         index[ref]["truncation"] = flags
             save_file(tensors, str(dst / filename))
             hashes[filename] = digest(dst / filename)
-        if kind == "native":
-            _check_native_inputs(split, keys, effective)
+        _check_effective_inputs(split, keys, effective, kind)
         with (dst / "index.jsonl").open("x", encoding="utf8", newline="\n") as f:
             for key, ref in keys.items():
                 f.write(canonical(dict(key=key, **index[ref])) + "\n")
@@ -379,16 +395,19 @@ class FeatureStore:
             if path.is_symlink() or digest(path) != checksum:
                 raise ValueError("shard digest mismatch")
 
-        if kind == "native":
-            # Revalidate old archives too. Read only the small ID tensors, once per ref.
-            grouped, effective = defaultdict(list), {}
-            for ref, item in unique.items():
-                grouped[item["file"]].append(ref)
-            for name, refs in grouped.items():
-                with safe_open(str(self.root / name), framework="pt", device="cpu") as f:
-                    for ref in refs:
+        # Also check pre-existing archives. Read one field per unique text,
+        # grouped by shard. Do not load embeddings, hidden states or offsets.
+        grouped, effective = defaultdict(list), {}
+        for ref, item in unique.items():
+            grouped[item["file"]].append(ref)
+        for name, refs in grouped.items():
+            with safe_open(str(self.root / name), framework="pt", device="cpu") as f:
+                for ref in refs:
+                    if kind == "native":
                         effective[ref] = _token_signature(f.get_tensor(ref + ".ids"))
-            _check_native_inputs(split, keys, effective)
+                    else:
+                        effective[ref] = _teacher_signature(f.get_tensor(ref + ".c"), unique[ref]["length"])
+        _check_effective_inputs(split, keys, effective, kind)
 
     def __getitem__(self, key):
         r = self.index[key]
