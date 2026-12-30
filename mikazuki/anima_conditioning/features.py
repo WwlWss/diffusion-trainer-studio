@@ -19,6 +19,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from .qwen_loader import DTYPES
+
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -82,7 +84,9 @@ def _root(path):
 
 
 def _jsonl(data):
-    return [json.loads(line, object_pairs_hook=_unique) for line in data.decode("utf-8-sig").splitlines()]
+    # str.splitlines would split legal caption characters such as U+2028.
+    return [json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
+            for line in data.removeprefix(b"\xef\xbb\xbf").splitlines()]
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,7 @@ class Split:
 
 def _partition(rows):
     keys, owners, pairs = set(), {}, defaultdict(list)
+    visits = set()
     near = defaultdict(set)
     required = {"key", "caption", "split", "family", "trusted"}
     allowed = required | {"teacher", "work", "template", "pair", "visit", "kind", "pair_trusted"}
@@ -109,6 +114,12 @@ def _partition(rows):
         keys.add(key)
         if type(r["trusted"]) is not bool or type(r.get("pair_trusted", True)) is not bool:
             raise ValueError("trust decisions must be explicit booleans")
+        if "visit" in r:
+            vid = r["visit"]
+            if (not isinstance(vid, list) or len(vid) != 2 or any(type(x) is not int for x in vid)
+                    or vid[0] < 1 or vid[1] < 0 or tuple(vid) in visits or part == "calibration"):
+                raise ValueError("invalid or duplicate visit ID")
+            visits.add(tuple(vid))
         if part == "calibration":
             if caption != "" or teacher != "" or not r["trusted"] or "pair" in r:
                 raise ValueError("only the trusted blank belongs in calibration")
@@ -149,16 +160,10 @@ def import_split(selection, out, *, selection_sha256, plan=None, plan_sha256=Non
         from mikazuki.visit_plan import VisitPlan
         if digest(plan) != plan_sha256:
             raise ValueError("wrong plan manifest")
-        seen = set()
         with VisitPlan(plan) as vp:
             for r in visits:
-                vid = r["visit"]
-                if not isinstance(vid, list) or len(vid) != 2:
-                    raise ValueError("expected [cycle, pos]")
-                v = vp.at(*vid)
-                if v.id in seen or v.caption != r["caption"]:
-                    raise ValueError("duplicate visit or final caption mismatch")
-                seen.add(v.id)
+                if vp.at(*r["visit"]).caption != r["caption"]:
+                    raise ValueError("final caption mismatch")
             info["plan_id"] = vp.fingerprint
         if digest(plan) != plan_sha256:
             raise ValueError("plan changed during import")
@@ -178,6 +183,12 @@ def read_split(path):
     rows = _jsonl(data)
     if any(info[k] != v for k, v in _partition(rows).items()):
         raise ValueError("changed split")
+    pinned = (info.get("plan_id"), info.get("plan_sha256"))
+    if any("visit" in r for r in rows):
+        if any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in pinned):
+            raise ValueError("visit references require a pinned plan")
+    elif pinned != (None, None):
+        raise ValueError("unexpected plan identity without visits")
     return Split(rows, fingerprint(info))
 
 
@@ -209,9 +220,13 @@ def _validate(kind, ts, identity, text, truncated):
     if native:
         if ids[-1] != identity["eos_token_id"] or set(ids[:-1].tolist()).intersection(identity["reserved_ids"]):
             raise ValueError("incorrect EOS or reserved token")
+        if (not text and n != 1) or (truncated and n != 512):
+            raise ValueError("inconsistent native blank or truncation length")
     offsets = ts["offsets"]
     if offsets.dtype != torch.long or offsets.shape != (n, 2):
         raise ValueError("invalid offsets")
+    if native and (offsets[-1] != -1).any():
+        raise ValueError("native EOS cannot have a text span")
     i, j = offsets.T
     if not (((i == -1) & (j == -1)) | ((0 <= i) & (i < j) & (j <= len(text)))).all():
         raise ValueError("offset outside caption")
@@ -223,9 +238,20 @@ def _validate(kind, ts, identity, text, truncated):
                 or t.shape != (length, 2560 if native else 1024) or not 1 <= length <= 512
                 or not torch.isfinite(t).all()):
             raise ValueError(f"invalid or non-finite {name}")
-    if native and ts["e"].dtype != ts["h"].dtype:
+    if native and (ts["e"].dtype != ts["h"].dtype
+                   or ("dtype" in identity and ts["e"].dtype != DTYPES.get(identity["dtype"]))):
         raise ValueError("inconsistent native precision")
     return n
+
+
+def _summary(index, rows):
+    """Count each deduplicated text exactly once, independently of its visits."""
+    extra = {}
+    if any("truncation" in row for row in index.values()):
+        extra["truncation"] = {key: sum(i["truncation"][key] for i in index.values())
+                               for key in ("qwen3", "t5")}
+    return dict(**extra, unique=len(index), rows=rows, truncated=sum(i["truncated"] for i in index.values()),
+                lengths=dict(Counter(str(i["length"]) for i in index.values())))
 
 
 def export_native(split_path, out, identity, extract, *, shard_size=128, batch_size=8):
@@ -251,6 +277,7 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                 for ref, result in zip(chunk, results, strict=True):
                     row = dict(result)
                     truncated = row.pop("truncated")
+                    flags = row.pop("truncation", None)
                     ts = {k: v.detach().cpu().contiguous().clone() for k, v in row.items()}
                     key, text = texts[ref]
                     try:
@@ -260,6 +287,11 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                     tensors.update({ref + "." + k: v for k, v in ts.items()})
                     index[ref] = dict(ref=ref, file=filename, fields=sorted(ts),
                                       length=length, truncated=truncated)
+                    if flags is not None:
+                        if (kind != "teacher" or set(flags) != {"qwen3", "t5"}
+                                or any(type(v) is not bool for v in flags.values()) or any(flags.values()) != truncated):
+                            raise ValueError("invalid per-tokenizer truncation flags")
+                        index[ref]["truncation"] = flags
             save_file(tensors, str(dst / filename))
             hashes[filename] = digest(dst / filename)
         with (dst / "index.jsonl").open("x", encoding="utf8", newline="\n") as f:
@@ -267,8 +299,7 @@ def export_features(split_path, out, identity, extract, *, kind, shard_size, bat
                 f.write(canonical(dict(key=key, **index[ref])) + "\n")
         info = dict(schema="q35.features.v1", kind=kind, split_id=split.id, identity=identity,
                     encoder_id=fingerprint(identity), files=hashes, index=digest(dst / "index.jsonl"),
-                    unique=len(index), rows=len(keys), truncated=sum(i["truncated"] for i in index.values()),
-                    lengths=dict(Counter(str(i["length"]) for i in index.values())))
+                    **_summary(index, len(keys)))
         write_json(dst / "manifest.json", info)
     return info
 
@@ -289,13 +320,32 @@ class FeatureStore:
         data = (self.root / "index.jsonl").read_bytes()
         if sha256(data).hexdigest() != info["index"]:
             raise ValueError("index digest mismatch")
-        self.index = {}
+        self.index, unique = {}, {}
+        fields = {"key", "ref", "file", "fields", "length", "truncated"}
+        if kind == "teacher" and "truncation" in info:
+            fields.add("truncation")
         for r in _jsonl(data):
+            if (not isinstance(r, dict) or set(r) != fields
+                    or type(r["truncated"]) is not bool or type(r["length"]) is not int
+                    or not 1 <= r["length"] <= 512):
+                raise ValueError("invalid feature index entry")
+            if "truncation" in r:
+                flags = r["truncation"]
+                if (set(flags) != {"qwen3", "t5"} or any(type(v) is not bool for v in flags.values())
+                        or any(flags.values()) != r["truncated"]):
+                    raise ValueError("invalid truncation flags")
             if r["key"] in self.index or r["ref"] != keys.get(r["key"]) or r["file"] not in info["files"]:
                 raise ValueError("wrong text binding")
+            item = {k: v for k, v in r.items() if k != "key"}
+            if unique.setdefault(r["ref"], item) != item:
+                raise ValueError("inconsistent index for repeated text")
             self.index[r["key"]] = r
         if self.index.keys() != keys.keys():
             raise ValueError("incomplete index")
+        summary = _summary(unique, len(keys))
+        if (set(info["files"]) != {r["file"] for r in unique.values()}
+                or canonical(summary) != canonical({k: info.get(k) for k in summary})):
+            raise ValueError("feature manifest does not match its index")
         self.stamps = {}
         for name, checksum in info["files"].items():
             if not re.fullmatch(r"[0-9]{6}\.safetensors", name):

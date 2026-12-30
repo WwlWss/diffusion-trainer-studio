@@ -1,4 +1,5 @@
 """Synthetic approved text only. No image file needs to exist."""
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -9,7 +10,7 @@ import torch
 
 from mikazuki.anima_conditioning.features import (
     FeatureStore, canonical, check_output, digest, export_native, fingerprint,
-    import_split, read_split, write_json,
+    import_split, read_json, read_split, write_json,
 )
 
 
@@ -48,7 +49,7 @@ class Features(unittest.TestCase):
         checksum = lines(self.source, self.rows)
         args = ["split", "--selection", str(self.source), "--out", str(self.split),
                 "--selection-sha256", checksum]
-        with patch.dict(os.environ, WORLD_SIZE="2"), self.assertRaisesRegex(ValueError, "single-process"):
+        with patch("os.environ", dict(os.environ, WORLD_SIZE="2")), self.assertRaisesRegex(ValueError, "single-process"):
             run(args)
         with self.assertRaises(ValueError):
             run(args + ["--train_qwen3_text_encoder"])
@@ -127,3 +128,66 @@ class Features(unittest.TestCase):
         index.write_bytes(index.read_bytes().replace(b'"a"', b'"x"'))
         with self.assertRaisesRegex(ValueError, "digest"):
             FeatureStore(self.out, "native", read_split(self.split))
+
+    def test_jsonl_preserves_unicode_line_separators(self):
+        self.rows[1].update(key="b\u2028b", caption="a\u2028b\u0085c\u2029d")
+        self.prepare()
+        split = read_split(self.split)
+        self.assertEqual(split.rows, self.rows)
+        export_native(self.split, self.out, self.identity, mock_encode)
+        store = FeatureStore(self.out, "native", split)
+        self.assertEqual(store["b\u2028b"]["ids"].numel(), 8)
+
+    def test_visit_revalidation_on_read(self):
+        self.prepare()
+        manifest = self.split / "manifest.json"
+        info = read_json(manifest)
+        info.update(plan_id="a"*64, plan_sha256="b"*64)
+        for visit in ([True, 0], [1, -1], [0, 1], [1, 2, 3], [1, 0]):
+            rows = [dict(r) for r in self.rows]
+            rows[0]["visit"], rows[1]["visit"] = [1, 0], visit
+            info["selection_sha256"] = lines(self.split / "selection.jsonl", rows)
+            manifest.write_bytes(canonical(info).encode())
+            with self.assertRaisesRegex(ValueError, "visit"):
+                read_split(self.split)
+        rows[1]["visit"] = [1, 1]
+        info["selection_sha256"] = lines(self.split / "selection.jsonl", rows)
+        for key in ("plan_id", "plan_sha256"):
+            manifest.write_bytes(canonical(dict(info, **{key: None})).encode())
+            with self.assertRaisesRegex(ValueError, "pinned plan"):
+                read_split(self.split)
+
+    def test_native_policy_and_dtype_rejections(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "precision"):
+            export_native(self.split, self.out, dict(self.identity, dtype="bf16"), mock_encode)
+        for problem in ("blank", "truncation", "EOS"):
+            def invalid(batch):
+                for key, text in batch:
+                    row = next(mock_encode([(key, text or "a" if problem == "blank" else text)]))
+                    if problem == "truncation":
+                        row["truncated"] = True
+                    elif problem == "EOS" and text:
+                        row["offsets"][-1] = torch.tensor([0, 1])
+                    yield row
+            with self.assertRaisesRegex(ValueError, problem):
+                export_native(self.split, self.out, self.identity, invalid)
+            self.assertFalse(self.out.exists())
+
+    def test_archive_consistency_before_reading_any_row(self):
+        self.prepare()
+        split = read_split(self.split)
+        info = export_native(self.split, self.out, self.identity, mock_encode)
+        manifest = self.out / "manifest.json"
+        for change in (dict(unique=999), dict(rows=999), dict(truncated=1), dict(lengths={"1": 999}),
+                       dict(files={**info["files"], "000001.safetensors": "a"*64})):
+            manifest.write_bytes(canonical(dict(info, **change)).encode())
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                FeatureStore(self.out, "native", split)
+        index = self.out / "index.jsonl"
+        entries = [json.loads(line) for line in index.read_bytes().splitlines()]
+        entries[2]["length"] += 1  # Same text as first row.
+        info["index"] = lines(index, entries)
+        manifest.write_bytes(canonical(info).encode())
+        with self.assertRaisesRegex(ValueError, "repeated text"):
+            FeatureStore(self.out, "native", split)

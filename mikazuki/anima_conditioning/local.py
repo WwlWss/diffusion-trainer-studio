@@ -84,5 +84,5 @@ def check_native(identity):
             or identity.get("use_cache") is not False or identity.get("add_special_tokens") is not False
             or identity.get("eos_token_id") not in identity.get("reserved_ids", [])
             or any(not re.fullmatch("[0-9a-f]{64}", identity.get(k, ""))
-                   for k in ("tokenizer_sha256", "config_sha256", "weights_sha256"))):
+                   for k in ("tokenizer_sha256", "config_sha256", "weights_sha256", "extractor_sha256"))):
         raise ValueError("unsupported frozen native feature contract")

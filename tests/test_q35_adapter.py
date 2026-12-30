@@ -51,7 +51,7 @@ class NativeTests(unittest.TestCase):
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[1]
         with patch.object(sys, "path", [str(root / "sd-scripts"), *sys.path]), \
-                patch.dict(os.environ, XFORMERS_FORCE_DISABLE_TRITON="1"):
+                patch("os.environ", dict(os.environ, XFORMERS_FORCE_DISABLE_TRITON="1")):
             from library import anima_models as am
         cls.am = am
         cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
