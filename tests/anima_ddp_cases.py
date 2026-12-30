@@ -6,6 +6,17 @@ from pathlib import Path
 from mikazuki.parameter_policy import canonicalize_parameter_policy
 from mikazuki.parameter_policy_editor import normalize_parameter_policy_editor_state
 
+# Omit the schedule to exercise the real Anima parser default.
+LOSS_CASES = (
+    ("l2", None, True),
+    ("huber", None, False),
+    ("huber", "exponential", False),
+    ("huber", "constant", True),
+    ("smooth_l1", None, False),
+    ("smooth_l1", "exponential", False),
+    ("smooth_l1", "constant", True),
+)
+
 
 def policy_for(group: str) -> dict:
     preset = Path(__file__).resolve().parents[1] / "config/presets/component-anima-finetune-muon.toml"

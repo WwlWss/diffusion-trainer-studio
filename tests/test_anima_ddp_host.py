@@ -14,9 +14,11 @@ from unittest.mock import patch
 import toml
 
 from mikazuki.app import training_api as api
+from mikazuki.app.models import APIResponseSuccess
 from mikazuki import training_launcher
 from mikazuki.anima_ddp_admission import anima_ddp_blockers
 from mikazuki.parameter_policy_matrix import parameter_policy_gpu_selection_blockers
+from tests.anima_ddp_cases import LOSS_CASES
 from tests.test_visit_plan_gui_api import form_values, request, write_plan
 from tests.test_visit_plan_mixed_webui import MIXED_BUCKET, ROOT, write_mixed_plan
 
@@ -198,6 +200,59 @@ class HostDDP(unittest.TestCase):
             self.assertEqual(result["admission"], "data_only")
             self.assertFalse(result["runtime_verified"])
             self.assertFalse(result["training_run"])
+
+    def test_loss_options_survive_import_and_gate_all_ddp_launch_paths(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(api.train_utils, "validate_model", return_value=(True, "")) as model,
+            patch.object(api, "materialize_sidecars"),
+            patch.object(api, "prepare_runtime_trainer") as stage,
+            patch.object(api, "materialize_anima_launch_side_effects"),
+            patch.object(api, "_write_text_atomic") as write,
+            patch.object(api, "run_prepared_train", return_value=APIResponseSuccess(message="mock", data={})) as launch,
+        ):
+            root = Path(tmp)
+            plan = write_mixed_plan(root)
+            for loss, schedule, allowed in LOSS_CASES:
+                with self.subTest(loss=loss, schedule=schedule):
+                    options = {"loss_type": loss}
+                    if schedule:
+                        options["huber_schedule"] = schedule
+                    raw = component(plan, qwen3=tmp, vae=tmp, ui_custom_params=toml.dumps(options))
+                    preview = self.success(api.preview_training_config, raw)
+                    bundle = json.loads(preview["bundle"])
+                    cfg = toml.loads(bundle["toml"])
+                    self.assertEqual((cfg["loss_type"], cfg.get("huber_schedule")), (loss, schedule))
+                    gui = self.success(api.rehydrate_training_config, bundle)["gui_state"]
+                    restored = dict(gui, gpu_ids=[3, 1])
+                    self.assertEqual(self.success(api.preview_training_config, restored)["effective_config"], cfg)
+                    pre = request(api.preflight_visit_plan, BACKEND, restored)
+                    cli = cli_check(root, bundle, 2)
+                    for mock in (model, stage, write, launch):
+                        mock.reset_mock()
+                    start = request(api.create_toml_file, BACKEND, restored)
+                    self.assertEqual(preview["runtime_ready"], allowed)
+                    if allowed:
+                        self.assertEqual(pre.status, "success", pre.message)
+                        self.assertEqual(cli.returncode, 0, cli.stderr)
+                        self.assertEqual(json.loads(cli.stdout)["budget"], pre.data["visit_plan"]["budget"])
+                        self.assertEqual(start.status, "success", start.message)
+                        launch.assert_called_once()
+                        self.assertEqual(toml.loads(write.call_args.args[1]), cfg)
+                    else:
+                        self.assertEqual(pre.status, "fail")
+                        self.assertNotEqual(cli.returncode, 0)
+                        self.assertEqual(start.status, "fail")
+                        for message in (" ".join(preview["runtime_blockers"]), pre.message, cli.stderr, start.message):
+                            self.assertIn("huber_schedule", message)
+                            self.assertIn("constant", message)
+                        for mock in (model, stage, write, launch):
+                            mock.assert_not_called()
+                        # The restriction is specific to Component DDP.
+                        single = self.success(api.preview_training_config, dict(gui, gpu_ids=[3]))
+                        self.assertTrue(single["runtime_ready"])
+                        standard = form_values(BACKEND, visit_plan_config=plan, gpu_ids=[3, 1], **MIXED_BUCKET, **options)
+                        self.success(api.preflight_visit_plan, standard)
 
     def test_start_uses_selected_order_once_and_rejects_bad_manifest(self):
         with TemporaryDirectory() as tmp:

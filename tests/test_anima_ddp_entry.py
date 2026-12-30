@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sys
 import tempfile
 import time
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tests.anima_ddp_entry_checks import LossTracker, check_metrics, check_windows, observe_diffusion
 from tests.anima_ddp_probe import REPO, config_for, init_gloo, make_plans, run_pair, write_policy
 
 
@@ -76,7 +78,7 @@ def _reject_bad_launches(script, argv):
                 trainer["train"](args)
 
 
-def _rank(root, phase, cuda):
+def _rank(root, phase, cuda, peer_state=None):
     import torch
     import torch.distributed as dist
     from mikazuki import anima_ddp
@@ -92,9 +94,10 @@ def _rank(root, phase, cuda):
     else:
         init_gloo()
     argv = ["--config_file", str(root / "train.toml"), "--output_dir", str(root / phase)]
-    if phase != "full":
-        checkpoint = "probe-step00000001-state" if phase == "restart" else "probe-state"
-        argv.extend(["--resume", str(root / "full" / checkpoint)])
+    if phase in ("restart", "finished", "split", "split_finished"):
+        name = "probe-step00000001-state" if phase in ("restart", "split") else "probe-state"
+        state = Path(peer_state) if rank and peer_state else root / "full" / name
+        argv.extend(["--resume", str(state)])
     if phase == "restart":
         argv.extend(["--max_data_loader_n_workers", "2"])
     features = runtime_features(argv)
@@ -127,10 +130,18 @@ def _rank(root, phase, cuda):
             assert not self.weight.requires_grad
             return images[:, :1, ::8, ::8].repeat(1, 16, 1, 1) * self.weight
 
-    result = dict(rank=rank, mode=phase, batches=[], steps=[], cache={})
+    result = dict(rank=rank, mode=phase, batches=[], steps=[], cache={}, recorded=[], displayed=[], tracker=[])
     load = VisitRuntime.dataloader
     restore, update = anima_ddp.after_resume, anima_ddp.step
     begin = None
+
+    def load_model(*args, **kwargs):
+        model = _model(anima_models)
+        if phase == "other":
+            # Produce a second valid history. Do not edit checkpoint files.
+            with torch.no_grad():
+                model.blocks[0].mlp.layer1.weight.add_(0.125)
+        return model
 
     def observe_loader(visit, accelerator):
         loader = load(visit, accelerator)
@@ -150,6 +161,8 @@ def _rank(root, phase, cuda):
 
     def observe_restore(args, visit, acc, session, opt, sched, *, model):
         restore(args, visit, acc, session, opt, sched, model=model)
+        if acc.is_main_process:
+            acc.trackers.append(LossTracker(result))
         assert isinstance(model, torch.nn.parallel.DistributedDataParallel)
         assert model.module.blocks[0].gradient_checkpointing and model.static_graph
         assert acc.num_processes == 2 and acc.process_index == acc.local_process_index == rank
@@ -194,15 +207,22 @@ def _rank(root, phase, cuda):
     if phase == "full" and not cuda:
         _reject_bad_launches(script, argv)
     with (
-        patch.object(anima_utils, "load_anima_model", side_effect=lambda *a, **k: _model(anima_models)),
-        patch.object(anima_utils, "load_qwen3_text_encoder", return_value=(Qwen(), tokenizer)),
-        patch.object(anima_train_utils, "load_qwen_image_vae", return_value=VAE()),
+        patch.object(anima_utils, "load_anima_model", side_effect=load_model) as dit,
+        patch.object(anima_utils, "load_qwen3_text_encoder", return_value=(Qwen(), tokenizer)) as qwen,
+        patch.object(anima_train_utils, "load_qwen_image_vae", return_value=VAE()) as vae,
+        observe_diffusion(result, _digest),
         patch.object(VisitRuntime, "dataloader", observe_loader),
         patch.object(anima_ddp, "after_resume", observe_restore),
         patch.object(anima_ddp, "step", observe_step),
         patch.object(sys, "argv", [script, *argv]),
     ):
-        runpy.run_path(script, run_name="__main__")
+        try:
+            runpy.run_path(script, run_name="__main__")
+        except ValueError as exc:
+            if phase.startswith("split") and "ranks disagree at resume inventory" in str(exc):
+                assert not (dit.called or qwen.called or vae.called or result["batches"] or result["steps"])
+                print(f"rank={rank} refused before model load; updates=0", flush=True)
+            raise
     if cuda:
         torch.cuda.synchronize(rank)
         result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(rank)
@@ -212,6 +232,7 @@ def _rank(root, phase, cuda):
 
 def _audit(root, phase, results):
     pair = results[phase]
+    check_metrics(pair)
     assert pair[0]["steps"] == pair[1]["steps"], "ranks disagree on gradients, LR, weights or child state"
     if phase == "full":
         assert len(list((root / "cache").rglob("*.npz"))) == 4
@@ -223,7 +244,7 @@ def _audit(root, phase, results):
             assert pair[0]["steps"][0]["weights"][name] != pair[0]["steps"][-1]["weights"][name]
     for r, ref in zip(pair, results["full"], strict=True):
         assert r["workers"] == (2 if phase == "restart" else 0)
-        assert r["begin"] == {"full": 0, "restart": 2, "finished": 8}[phase]
+        assert r["begin"] == {"full": 0, "repeat": 0, "restart": 2, "finished": 8}[phase]
         assert r["resumed_step"] == r["begin"] // 2
         assert r["batches"] == ref["batches"][r["begin"]:]
         assert r["steps"] == ref["steps"][r["resumed_step"]:]
@@ -262,10 +283,14 @@ def exercise(root: Path, logs: Path, *, cuda=False):
         env.update(CUDA_VISIBLE_DEVICES=os.environ["CUDA_VISIBLE_DEVICES"], ACCELERATE_USE_CPU="false",
                    CUBLAS_WORKSPACE_CONFIG=":4096:8", DTS_ANIMA_DDP_WORLD_SIZE="2")
     results = {}
-    for phase in PHASES:
+    for phase in (*PHASES, "repeat"):
         folder = logs / phase
-        codes = run_pair(folder, MODULE, ["--rank", str(root), phase, "cuda" if cuda else "cpu"],
-                         env=env, timeout=300)
+        argv = ["--rank", str(root), phase, "cuda" if cuda else "cpu"]
+        if phase == "restart":
+            # Different mount paths are fine when every verified file matches.
+            mirror = shutil.copytree(root / "full" / "probe-step00000001-state", root / "mirror")
+            argv.append(str(mirror))
+        codes = run_pair(folder, MODULE, argv, env=env, timeout=300)
         if any(codes):
             for rank in range(2):
                 print((folder / f"rank{rank}.log").read_text(encoding="utf8", errors="replace")[-4500:])
@@ -280,9 +305,79 @@ def exercise(root: Path, logs: Path, *, cuda=False):
                 r["global_visits_per_second"] = rate
         print("Anima DDP", phase, codes, "updates", len(pair[0]["steps"]), "cache", pair[0]["cache"], flush=True)
         (logs / "entry.json").write_text(json.dumps(results, indent=2), encoding="utf8")
+    if not cuda:
+        _reject_split_checkpoints(root, logs, env, results["full"])
+
+
+def _reject_split_checkpoints(root, logs, env, baseline):
+    """Fork a valid run with a different initial DiT at identical training settings."""
+    codes = run_pair(logs / "other", MODULE, ["--rank", str(root), "other", "cpu"], env=env, timeout=300)
+    assert codes == (0, 0), codes
+    other = [json.loads((root / f"other-{rank}.json").read_bytes()) for rank in (0, 1)]
+    assert other[0]["steps"] == other[1]["steps"]
+    assert other[0]["steps"][0]["weights"] != baseline[0]["steps"][0]["weights"]
+    check_metrics(other)
+    evidence = {}
+    for phase, name in (("split", "probe-step00000001-state"), ("split_finished", "probe-state")):
+        checkpoints = [root / source / name for source in ("full", "other")]
+        saved = [json.loads((p / "dts_visit_progress.json").read_bytes()) for p in checkpoints]
+        inventories = [state.pop("state_files") for state in saved]
+        for state in saved:
+            del state["progress_sha256"]
+        assert saved[0] == saved[1]
+        models = [files["model.safetensors"][1] for files in inventories]
+        assert models[0] != models[1]
+        argv = ["--rank", str(root), phase, "cpu", str(checkpoints[1])]
+        codes = run_pair(logs / phase, MODULE, argv, env=env, timeout=300)
+        for rank, code in enumerate(codes):
+            log = (logs / phase / f"rank{rank}.log").read_text(encoding="utf8", errors="replace")
+            assert code == 1, log[-1800:]
+            assert f"rank={rank} refused before model load; updates=0" in log, log[-1800:]
+            assert "ValueError: Anima Component DDP: ranks disagree at resume inventory" in log, log[-1800:]
+        assert not list((root / phase).rglob("*-state*"))
+        evidence[phase] = dict(step=saved[0]["global_step"], next_batch=saved[0]["next_batch"],
+                               model_sha256=models, exits=codes, updates=0, published=False,
+                               stage="resume inventory")
+        print(phase, evidence[phase], flush=True)
+    (logs / "split.json").write_text(json.dumps(evidence, indent=2), encoding="utf8")
 
 
 class GeneratedEntryTests(unittest.TestCase):
+    def test_seed_zero_real_streams_and_short_windows(self):
+        """64 actual diffusion calls per rank, including multi-sample losses and G=3 tails."""
+        import toml
+        from tests.test_visit_plan_mixed_ddp import MIXED_RECORDS, _write
+
+        scratch = REPO / "config" / "autosave"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as folder:
+            root = Path(folder)
+            make_plans(root)
+            mixed = root / "mixed"
+            manifest = json.loads((mixed / "plan.json").read_bytes())
+            manifest["cycle_counts"] = [128, 128]
+            records = [dict(MIXED_RECORDS[i % 4], cycle=c, pos=i) for c in (1, 2) for i in range(128)]
+            _write(mixed, records, manifest)
+            write_policy(root / "B.json")
+            cfg = config_for(root, "B2")
+            cfg.update(seed=0, train_batch_size=2, loss_type="huber", huber_schedule="constant",
+                       output_name="stream", qwen3_max_token_length=32, t5_max_token_length=32)
+            (root / "train.toml").write_text(toml.dumps(cfg), encoding="utf8")
+            logs = Path(os.environ.get("DTS_DDP_LOG_DIR", folder)) / "streams"
+            codes = run_pair(logs, MODULE, ["--rank", str(root), "streams", "cpu"], timeout=300)
+            self.assertEqual(codes, (0, 0))
+            pair = [json.loads((root / f"streams-{rank}.json").read_bytes()) for rank in (0, 1)]
+            self.assertEqual(pair[0]["steps"], pair[1]["steps"])
+            self.assertEqual(len(pair[0]["steps"]), 22)
+            calls = list(zip(*(r["batches"] for r in pair), strict=True))
+            self.assertEqual(len(calls), 64)
+            self.assertTrue(all(a["valid"] == b["valid"] == 2 and a["noise"] != b["noise"] for a, b in calls))
+            self.assertTrue(all(a["cpu_rng"] != b["cpu_rng"] for a, b in calls))
+            for start in range(0, 64, 8):
+                self.assertTrue(any(a["timesteps"] != b["timesteps"] for a, b in calls[start:start + 8]))
+            check_windows(pair, ([(3, 12)] * 10 + [(2, 8)]) * 2)
+            (logs / "streams.json").write_text(json.dumps(pair, indent=2), encoding="utf8")
+
     def test_staging_retains_both_features_and_rebuilds_stale_entry(self):
         from mikazuki.anima_runtime import _cache_key, _is_valid_materialized_tree, materialize_anima_runtime_tree
 
@@ -324,6 +419,6 @@ class GeneratedEntryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--rank"]:
-        _rank(Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "cuda")
+        _rank(Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "cuda", *sys.argv[5:])
     else:
         unittest.main()

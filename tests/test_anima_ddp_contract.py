@@ -5,6 +5,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import runpy
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,7 +19,7 @@ from mikazuki import anima_ddp
 from mikazuki.anima_ddp_state import _fixed_groups, validate_children
 from mikazuki.parameter_policy_trainer import create_parameter_policy_session, make_legacy_scheduler_factory
 from tests._parameter_policy_admission_fixtures import make_test_admission_kwargs
-from tests.anima_ddp_cases import policy_for
+from tests.anima_ddp_cases import LOSS_CASES, policy_for
 from tests.anima_ddp_reference import MiniDiT, sample_losses
 from tests.test_visit_plan_mixed_ddp import config, make_fixture
 
@@ -53,6 +55,56 @@ class Contracts(unittest.TestCase):
             args=self.args, train_type=BACKEND, roots={"dit": model},
             **make_test_admission_kwargs(self.args, BACKEND),
         )
+
+    def test_generated_loss_options(self):
+        # The unmodified meta model and the generated trainer both import
+        # "library". Give the staged code a fresh interpreter and module cache.
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "tests.test_anima_ddp_contract.Contracts.staged_loss_options"],
+            capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, PYTHONUTF8="1"), timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def staged_loss_options(self):
+        from mikazuki.anima_runtime import materialize_anima_runtime_tree
+
+        # The Component bridge locates the DTS host via its parent directories.
+        cache = self.enterContext(TemporaryDirectory(dir=Path(__file__).resolve().parents[1]))
+        tree = materialize_anima_runtime_tree(("parameter_policy_runtime", "visit_plan"), cache_root=cache)
+        self.path.write_text(json.dumps(policy_for("B")), encoding="utf-8")
+        with patch.object(sys, "path", [str(tree), *sys.path]):
+            trainer = runpy.run_path(str(tree / "anima_train.py"))
+            parser = trainer["setup_parser"]()
+            env = dict(WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", RANK="1", LOCAL_RANK="1")
+            # Stop allowed combinations at the very next statement, before
+            # trainer setup. Invalid combinations must never reach this point.
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                trainer["args_util"], "verify_training_args", side_effect=RuntimeError("past preflight")
+            ) as boundary:
+                for loss, schedule, allowed in LOSS_CASES:
+                    with self.subTest(loss=loss, schedule=schedule):
+                        argv = ["--loss_type", loss] + (["--huber_schedule", schedule] if schedule else [])
+                        args = parser.parse_args(argv)
+                        self.assertEqual(args.huber_schedule, schedule or "snr")
+                        vars(args).update(vars(self.args))
+                        # Pinned Anima passes no diffusion scheduler to this helper.
+                        threshold = trainer["loss_util"].get_huber_threshold_if_needed
+                        times = torch.tensor([0.2, 0.7])
+                        boundary.reset_mock()
+                        if allowed:
+                            result = threshold(args, times, None)
+                            if loss == "l2":
+                                self.assertIsNone(result)
+                            else:
+                                torch.testing.assert_close(result, torch.full_like(times, args.huber_c * args.huber_scale))
+                            with self.assertRaisesRegex(RuntimeError, "past preflight"):
+                                trainer["train"](args)
+                        else:
+                            with self.assertRaises(AttributeError if schedule else NotImplementedError):
+                                threshold(args, times, None)
+                            with self.assertRaisesRegex(ValueError, "huber_schedule.*constant"):
+                                trainer["train"](args)
+                            boundary.assert_not_called()
 
     def test_real_anima_meta_40_and_28(self):
         expected = {"A": (2516582400, 253251584), "B": (2516582400, 387915264),
@@ -155,6 +207,9 @@ class Contracts(unittest.TestCase):
         env = dict(WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", RANK="1", LOCAL_RANK="1")
         with patch.dict(os.environ, env, clear=True):
             anima_ddp.preflight(self.args, visit_trainer=True)
+            for seed in (None, 0, 2**32 - 1):
+                with self.subTest(seed=seed), patch.dict(vars(self.args), seed=seed):
+                    anima_ddp.preflight(self.args, visit_trainer=True)
             for name in ("random_crop", "color_aug"):
                 online = vars(self.args).copy()
                 online.pop("visit_latent_cache_dir")
@@ -170,6 +225,7 @@ class Contracts(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         anima_ddp.preflight(self.args, visit_trainer=True)
             for key, value in (("full_bf16", True), ("train_qwen3_text_encoder", True),
+                               ("loss_type", "unknown"), ("seed", True), ("seed", -1), ("seed", 2**32),
                                ("cpu_offload_checkpointing", True), ("mixed_precision", "fp16"),
                                ("num_processes", 2), ("deepspeed", True), ("torch_compile", True),
                                ("max_grad_norm", -1), ("lr_scheduler", "cosine_with_min_lr"),
