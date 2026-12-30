@@ -3,6 +3,18 @@ on:
   pull_request:
     paths:
       - "**/*visit_plan*"
+      - "mikazuki/anima_ddp*.py"
+      - "mikazuki/anima_finetune*.py"
+      - "mikazuki/parameter_policy*.py"
+      - "mikazuki/parameter_routing.py"
+      - "mikazuki/model_component_profiles.py"
+      - "mikazuki/optimizer_profiles.py"
+      - "mikazuki/visit_latent_cache.py"
+      - "tests/*anima_ddp*.py"
+      - "config/presets/component-anima-finetune*.toml"
+      - "tools/apply_anima_parameter_policy_runtime_patch.py"
+      - "tools/verify_anima_ddp_cuda.py"
+      - "scripts/dev/library/dts_parameter_policy_bridge.py"
       - ".github/workflows/visit-plan.yml"
       - "mikazuki/anima_runtime.py"
       - "mikazuki/frontend_training_patch.py"
@@ -32,7 +44,7 @@ jobs:
         # Playwright 1.58 ships a Chromium build for Ubuntu 24.04.
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
       HF_HUB_OFFLINE: "1"
@@ -41,6 +53,7 @@ jobs:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       WANDB_MODE: disabled
+      DTS_DDP_LOG_DIR: ${{ github.workspace }}/.ddp-test-logs
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,6 +79,8 @@ jobs:
           python -m tools.visit_plan example demo-visits
           python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-plan.toml
           python -m tools.visit_plan check demo-visits/plan.json --config examples/visit-plan.toml --backend sdxl-finetune --world-size 2
+          python -m tools.visit_plan example demo-ddp --component-ddp
+          python -m tools.visit_plan check demo-ddp/plan.json --config demo-ddp/train.toml --backend anima-finetune --world-size 2
       - name: Verify two-rank losses, restart and unique ownership with Gloo
         run: python -m unittest tests.test_visit_plan_ddp -v
       - name: Verify per-visit images, latents and masks across worker restarts
@@ -80,6 +95,14 @@ jobs:
         run: python -m unittest tests.test_visit_plan_mixed_cache tests.test_visit_plan_mixed_webui -v
       - name: Verify mixed-source two-rank Gloo accumulation, resume and shared cache
         run: python -m unittest tests.test_visit_plan_mixed_ddp -v
+      - name: Check Anima Component DDP admission, CLI and live meta routing
+        run: python -m unittest -v tests.test_anima_ddp_contract tests.test_anima_ddp_host
+      - name: Compare native two-rank Gloo updates against the independent window reference
+        run: python -m unittest -v tests.test_anima_ddp_numerics
+      - name: Exercise the generated Component trainer and resume in fresh processes
+        run: python -m unittest -v tests.test_anima_ddp_entry
+      - name: Verify rank-local failures and atomic state publication
+        run: python -m unittest -v tests.test_anima_ddp_faults
       - name: Check existing caption behavior
         run: python -m unittest tests.test_multi_caption_config tests.test_multi_caption_request_contract tests.test_multi_caption_safety tests.test_multi_caption_backend_matrix tests.test_multi_caption_runtime_parity -v
       - name: Check source switching and exports in Chromium
@@ -88,3 +111,15 @@ jobs:
           python -m pip install playwright==1.58.0
           python -m playwright install --with-deps chromium
           python -m unittest tests.test_visit_plan_gui_browser -v
+          python -m unittest -v tests.test_anima_ddp_browser
+      - name: Retain synthetic per-rank traces and numeric comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anima-ddp-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            .ddp-test-logs/**/*.log
+            .ddp-test-logs/**/*.json
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn

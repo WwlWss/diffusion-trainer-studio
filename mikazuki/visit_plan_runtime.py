@@ -71,6 +71,7 @@ class VisitDataset(torch.utils.data.Dataset):
         self.disk = None
         self.cache_dir = cache_root(vars(args))
         self.cache_to_disk = bool(getattr(args, "cache_latents_to_disk", False))
+        self.cache_enabled = self.cache_to_disk or bool(getattr(args, "cache_latents", False))
         self.sdxl_sampling = _sdxl_sampling(backend, vars(args))
         self.encoder_id = None
         self.encoder_ids = {}
@@ -145,7 +146,9 @@ class VisitDataset(torch.utils.data.Dataset):
         if disk or not self._anima:
             error = None
             try:
-                identities = encoder_identities(
+                # Component DDP already bound the frozen VAE before warming.
+                # Consume its result once so a new task cannot inherit it.
+                identities = vars(self).pop("_bound_vae_ids", None) or encoder_identities(
                     model, self.backend, self.plan.variants, flip=self.subset.flip_aug,
                     alpha=self.subset.alpha_mask, interpolation=self.interpolation,
                 )
@@ -177,9 +180,15 @@ class VisitDataset(torch.utils.data.Dataset):
             # After a partial warm-up, one rank may have all hits while its
             # peer has many misses. Bound the skew and propagate failures
             # without waiting for the rest of a million-image plan.
+            local_assets = (self.schedule.memory_assets(self.start_batch, self.rank)
+                            if self._anima and not disk and self.schedule.details["component"] else None)
             while chunk := list(islice(indices, 128 * self.schedule.world_size)):
                 error = None
                 try:
+                    # Filter *inside* a global chunk. Even an empty rank must
+                    # participate in the same number of failure exchanges.
+                    if local_assets is not None:
+                        chunk = [(i, idx) for i, idx in chunk if local_assets[self.schedule.asset_slot(idx)]]
                     self._warm(limit, encode, chunk)
                 except Exception as exc:
                     error = f"rank {self.rank}: {exc}"
@@ -358,7 +367,9 @@ class VisitRuntime:
             identities = [None] * self.world_size
             # Ranks must agree on who warms the cache within a run. The next
             # run can switch memory/disk because both use identical sampling.
-            torch.distributed.all_gather_object(identities, fingerprint([self.progress(), self.dataset.cache_to_disk]))
+            torch.distributed.all_gather_object(identities, fingerprint([
+                self.progress(), self.dataset.cache_to_disk, self.dataset.cache_enabled,
+            ]))
             _require(len(set(identities)) == 1, "ranks disagree on plan, images, schedule or checkpoint progress")
 
     def dataloader(self, accelerator):
@@ -469,6 +480,9 @@ class VisitRuntime:
         inventory = data.pop("state_files", None)
         _require(inventory and inventory == _state_inventory(folder), "incomplete trainer state")
         self._check_saved_files(inventory)
+        # Do not include a resume path in the next portable snapshot. Compare
+        # the verified files independently of where each process found them.
+        self.resume_inventory_sha256 = fingerprint(inventory)
         for key in ("consumed_windows", "global_step", "next_batch"):
             _require(type(data.get(key)) is int, f"invalid state field {key}")
             setattr(self, key, data[key])
@@ -485,6 +499,11 @@ class VisitRuntime:
         for rank in range(self.world_size):
             name = f"random_states_{rank}.pkl"
             _require(name in inventory, f"missing RNG state for rank {rank}: {name}")
+        if (self.world_size > 1 and self.schedule.details["component"]
+                and self.schedule.details["backend"] == "anima-finetune"):
+            from .parameter_policy_trainer import PARAMETER_POLICY_CHECKPOINT_MANIFEST
+            for name in (PARAMETER_POLICY_CHECKPOINT_MANIFEST, f"{SCHEDULER_NAME}.bin"):
+                _require(name in inventory, f"missing Anima Component state: {name}")
         for name, (size, _) in inventory.items():
             _require(size > 0, f"empty trainer state: {name}")
 
@@ -524,7 +543,11 @@ class VisitRuntime:
                 # and all registered save hooks and per-rank RNG writers intact.
                 writer = copy(accelerator)
                 writer.scaler = None
-            writer.save_state(str(tmp))
+            if hasattr(self, "component_config"):
+                from .anima_ddp_state import save_rank_state
+                save_rank_state(writer, tmp)
+            else:
+                writer.save_state(str(tmp))
         except Exception as exc:
             error = f"rank {self.rank}: {exc}"
         errors = [error] * self.world_size

@@ -31,17 +31,17 @@ def _library_version(package):
         return None
 
 
-def _vae_digest(model):
-    """Hash actual loaded parameters and buffers, including embedded SDXL VAEs."""
+def module_digest(model):
+    """Hash the loaded parameters and persistent buffers of a frozen encoder."""
     import torch
 
     state = model.state_dict()
     if not state:
-        raise ValueError("Visit Plan: cannot fingerprint a VAE with no parameters or buffers")
+        raise ValueError("Visit Plan: cannot fingerprint an encoder with no parameters or buffers")
     digest = sha256()
     for name, tensor in sorted(state.items()):
         if not isinstance(tensor, torch.Tensor) or tensor.is_meta:
-            raise ValueError(f"Visit Plan: cannot verify VAE tensor {name}")
+            raise ValueError(f"Visit Plan: cannot verify encoder tensor {name}")
         digest.update(json.dumps([name, list(tensor.shape), str(tensor.dtype)]).encode())
         # Transfer only one tensor at a time. Byte views also support BF16.
         raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
@@ -70,7 +70,7 @@ def _identity_material(model, backend, *, flip, alpha, interpolation):
     }
     return {
         "version": FORMAT, "backend": backend,
-        "vae": _vae_digest(model), "class": [cls.__module__, cls.__qualname__],
+        "vae": module_digest(model), "class": [cls.__module__, cls.__qualname__],
         "config": json.dumps([config, options], sort_keys=True, default=str),
         "dtype": str(getattr(model, "dtype", None)),
         "flip": flip, "alpha": alpha, "resize_interpolation": interpolation,

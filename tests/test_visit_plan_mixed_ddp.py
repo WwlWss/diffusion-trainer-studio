@@ -113,8 +113,10 @@ def rank_main(rank, root, kind, phase, tree):
     torch.set_num_threads(1)
     _log(log_path, "stage", "2-torch")
     from datetime import timedelta
-    dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=60),
-                            init_method=(log_path.parent / "rendezvous").as_uri())
+    from tests.anima_ddp_probe import ipv4_gloo
+    with ipv4_gloo():
+        dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=60),
+                                init_method=(log_path.parent / "rendezvous").as_uri())
     _log(log_path, "stage", "3-init-done")
     try:
         sys.path.insert(0, str(tree))

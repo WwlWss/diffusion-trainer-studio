@@ -696,6 +696,17 @@ class VisitSchedule:
                 seen[slot] = 1
                 yield index
 
+    def memory_assets(self, next_batch, rank):
+        """Bitmap of assets this rank will read, including its zero-weight placeholders."""
+        needed = bytearray(self.assets + 1)
+        for batch in range(next_batch, self.stop):
+            for index in self.local(batch, rank) or (self.order[self.starts[batch]],):
+                needed[self._image_ids[index]] = 1
+        return needed
+
+    def asset_slot(self, index):
+        return self._image_ids[index]
+
     def __len__(self):
         return len(self.starts) - 1
 
@@ -712,14 +723,33 @@ class VisitSchedule:
         return start, end, self.starts[end] - self.starts[start]
 
     def budget(self):
+        # Derive both the full and capped figures from the actual global
+        # boundaries. A partial final window is never carried into a new cycle.
+        cycles = []
+        first = 0
+        for cycle, last in enumerate(self.cycle_ends, 1):
+            stop = max(first, min(last, self.stop))
+            empty = sum(
+                self.world_size - math.ceil((self.starts[i+1] - self.starts[i]) / self.batch)
+                for i in range(first, stop)
+            )
+            cycles.append(dict(
+                cycle=cycle, total_visits=self.starts[last] - self.starts[first],
+                scheduled_visits=self.starts[stop] - self.starts[first],
+                sync_batches=stop - first, full_sync_batches=last - first,
+                optimizer_steps=bisect_right(self.ends, stop) - bisect_right(self.ends, first),
+                full_optimizer_steps=bisect_right(self.ends, last) - bisect_right(self.ends, first),
+                placeholders=empty,
+            ))
+            first = last
         return dict(total_visits=len(self.plan), unique_images=self.assets, world_size=self.world_size,
                     per_device_batch_size=self.batch, gradient_accumulation_steps=self.accumulation,
+                    nominal_effective_batch=self.width * self.accumulation, cycles=cycles,
                     cycle_batch_ends=self.cycle_ends, batches_per_rank=len(self),
                     planned_batches_per_rank=self.stop, optimizer_steps=self.steps,
                     full_optimizer_steps=len(self.ends), scheduled_visits=self.starts[self.stop],
                     remaining_visits=len(self.plan)-self.starts[self.stop], truncated=self.stop < len(self),
-                    placeholders=sum(max(0, self.world_size - math.ceil((b-a)/self.batch))
-                                     for a, b in zip(self.starts, self.starts[1:self.stop+1])))
+                    placeholders=sum(row["placeholders"] for row in cycles))
 
 
 def preflight(config: dict, train_type: str, *, inspect_images: bool = True) -> dict:

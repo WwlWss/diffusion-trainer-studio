@@ -14,6 +14,7 @@ developed.
 
 from __future__ import annotations
 
+import re
 from typing import Final
 
 
@@ -106,8 +107,10 @@ PARAMETER_POLICY_SEMANTIC_BLOCKER_FEATURES: Final[frozenset[str]] = frozenset(
 )
 
 
-def parameter_policy_gpu_selection_blockers(gpu_ids: object) -> list[str]:
-    """Fail closed on explicit multi-GPU Component launch until DDP is qualified."""
+def parameter_policy_gpu_selection_blockers(
+    gpu_ids: object, *, train_type=None, policy=None, effective_config=None,
+) -> list[str]:
+    """Keep context-free callers conservative. Never infer support from W."""
 
     if gpu_ids in (None, "", []):
         return []
@@ -115,16 +118,23 @@ def parameter_policy_gpu_selection_blockers(gpu_ids: object) -> list[str]:
         raise ValueError(
             "Parameter Policy GPU selection must be a list/tuple when supplied."
         )
-    normalized = [str(value).strip() for value in gpu_ids if str(value).strip()]
+    normalized = [str(value).strip() for value in gpu_ids]
+    if any(not re.fullmatch(r"0|[1-9][0-9]*", value) for value in normalized):
+        raise ValueError("Parameter Policy gpu_ids 必须是有效的非负整数设备编号。")
     if len(set(normalized)) != len(normalized):
         raise ValueError(
             "Parameter Policy GPU selection contains duplicate device ids: "
             + ", ".join(normalized)
         )
     if len(normalized) > 1:
+        if train_type == "anima-finetune" and policy is not None and effective_config is not None:
+            from mikazuki.anima_ddp_admission import anima_ddp_blockers
+
+            return anima_ddp_blockers(
+                policy, train_type=train_type, effective_config=effective_config, world_size=len(normalized),
+            )
         return [
-            "Component-wise v1 当前只开放单 GPU Start；显式多 GPU/DDP "
-            "尚未完成 CompositeOptimizer、checkpoint 与跨进程 ownership 验证。"
+            "当前 Component 配置只开放单 GPU Start；多 GPU/DDP 需要 Anima 全参 Visit Plan 和完整策略。"
         ]
     return []
 

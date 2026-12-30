@@ -61,7 +61,13 @@ def validate_visit_plan_config(config: dict, train_type: str, overrides: dict | 
     """Check routing before any backend can discard conflicting fields."""
     active = "visit_plan_config" in config or config.get("dataset_source") == "visit_plan"
     overrides = overrides or {}
-    if active and "gpu_ids" in overrides:
+    if active and config.get("parameter_policy_config"):
+        from mikazuki.anima_ddp_admission import LAUNCHER_FIELDS
+
+        keys = sorted(k for k in config.keys() | overrides.keys() if k.lower() in LAUNCHER_FIELDS)
+        if keys:
+            raise ValueError("Visit Plan 请通过显卡设置指定 " + ", ".join(keys) + "，请勿在训练配置中覆盖启动拓扑。")
+    elif active and "gpu_ids" in overrides:
         raise ValueError("Visit Plan 请通过显卡设置选择 gpu_ids，不能在自定义参数中覆盖启动卡数。")
     if "visit_latent_cache_dir" in overrides:
         raise ValueError("请通过 Visit Plan 的 visit_latent_cache_dir 设置缓存目录，不能在自定义参数中覆盖。")

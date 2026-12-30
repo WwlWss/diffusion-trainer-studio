@@ -186,6 +186,62 @@ The page/backend alias is important for SDXL Full: presets are filtered against
 the visible page key `sdxl-full`, while the host resolves it to
 `sdxl-finetune` for runtime validation.
 
+### Anima Full with a single host and multiple GPUs
+
+The multi-process Component path is specific to **Anima Full + Visit Plan**.
+Choose a single-source v1 plan or a mixed-source v2 plan, then select the GPUs
+in the intended order. Each local rank holds a full DiT, gradients and optimizer
+state. The model and state must fit on **each** GPU. Increasing the GPU count
+does not scale the learning rate. See the [walkthrough and CLI](visit-plan.md#anima-component-ddp).
+
+* Start with `component-anima-finetune-muon.toml`. Freeze Qwen3 and the VAE.
+  Train or freeze `dit.llm_adapter` independently. Every active profile must be
+  Muon (pytorch-optimizer 3.10.0) or AdamW (Torch). Give every Muon route its
+  own explicit AdamW fallback and LR. For an AdamW-only comparison use one
+  AdamW profile with independent component rates.
+* Use FP32 or mixed BF16 with FP32 trainable weights. Ordinary gradient
+  checkpointing, static DDP graphs, accumulation and global norm clipping
+  are supported. Leave custom scheduler classes, CPU/offload checkpointing,
+  Full BF16, FP8, block swapping, compilation, fused updates, DistributedMuon,
+  model sharding, DeepSpeed and multi-node execution disabled. Other Component
+  backends and Anima directory training keep their single-GPU restrictions.
+* The UI preview checks the configuration. Explicit preflight also checks the
+  images and budget. The trainer audits live aliases, group order and routing on
+  each rank before wrapping, after preparation and after loading. Each Parameter
+  belongs to one child optimizer group on **each** rank. The scheduler counts
+  successful global updates, including short final windows.
+* For a fresh run, an explicit seed from 0 through 4294967295 controls shared
+  initialization, scheduling and flips. After DDP synchronization the training
+  stream on each rank uses `(seed + rank) % 2**32`. Resume restores the saved
+  streams, even when an older checkpoint contains identical streams. All ranks
+  must load the same verified files. Identical copies at different paths work.
+* Use `l2` (default) or `l1`. Both `huber` and `smooth_l1` require an explicit
+  `huber_schedule="constant"`. The pinned Anima threshold helper has no noise
+  scheduler for the default `snr` or for `exponential`.
+  Use positive numeric `huber_c` and `huber_scale` (defaults 0.1 and 1.0).
+  The threshold and its square must remain positive and finite in the loss calculation.
+* Each successful update logs the global mean loss over its real visits.
+  The metric retains per-sample weights and masks and excludes padding and
+  backward scaling. The progress and epoch averages weight each window by
+  its real visit count and start fresh on each invocation, including resume.
+* For a short diagnostic, set `DTS_ANIMA_DDP_DIAGNOSTIC_STEPS=1,2,4` in the
+  launcher environment. Each rank logs the global pre-clip norm and samples the
+  first 4,096 elements (or fewer) of the first parameter in each LR group. The
+  samples include pre/post-clip gradient norms and `||ΔW|| / max(||W||, 1e-12)`.
+  The Muon matrix coefficient is logged separately from the group LR. The
+  resulting update also depends on the optimizer state. Leave this variable
+  unset for normal operation.
+* Importing a `.dts.json` bundle verifies the sidecar and retains the local GPU
+  selection. Check the recomputed budget. Exact continuation requires the
+  complete state directory, including every rank's RNG, and the original
+  schedule, routing, precision and policy. To change the policy or topology,
+  create a new task initialized from weights. Compatible image caches can
+  still be shared across those tasks.
+
+The offline tests exercise two native CPU/Gloo ranks and check scheduling
+at 2, 4 and 8 ranks. Real CUDA/NCCL, production weights, memory and throughput
+require separate hardware acceptance.
+
 ## Qualification blockers vs semantic blockers
 
 Two blocker classes are intentionally different.

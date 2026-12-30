@@ -8,6 +8,7 @@ fail before the first directory scan or model load.
 from __future__ import annotations
 
 from pathlib import Path
+from textwrap import indent
 
 from tools.apply_anima_qwen3_sd_scripts_patch import replace_once
 
@@ -35,6 +36,11 @@ def validate_visit_args(args):
     from mikazuki.visit_plan import validate_config
     if not args.visit_plan_config:
         raise ValueError("This Anima trainer requires --visit_plan_config. Use the regular trainer for directory data.")
+    if not str(getattr(args, "parameter_policy_config", "") or "").strip() and (
+        os.environ.get("DTS_ANIMA_DDP_WORLD_SIZE")
+        or str(getattr(args, "optimization_mode", "")).strip().lower() == "component"
+    ):
+        raise ValueError("Component training requires parameter_policy_config.")
     validate_config(vars(args), "anima-finetune")
 
 
@@ -71,7 +77,7 @@ _DATASET = '''    # Only the plan enumerates assets and batches.
         return
     train_dataset_group = visit.dataset
     train_dataset_group.verify_bucket_reso_steps(16)
-    if args.debug_dataset:
+    if args.debug_dataset and not visit.finished:
         # Same on-demand tokenization as training. No model loading or commit.
         strategy_base.TokenizeStrategy.set_strategy(build_visit_tokenizer(args))
         train_dataset_group.set_current_strategies()
@@ -83,6 +89,143 @@ _DATASET = '''    # Only the plan enumerates assets and batches.
         raise ValueError("cache_latents is incompatible with color_aug or random_crop.")
 
 '''
+
+
+def _component_ddp(text: str) -> str:
+    """Join Component ownership and Visit Plan window/state lifecycles."""
+    text = replace_once(text, "anima_ddp.preflight(args, visit_trainer=False)",
+                        "anima_ddp.preflight(args, visit_trainer=True)", "Anima DDP data source")
+    text = replace_once(
+        text, "    visit.verify_ranks(accelerator)\n    if visit.finished:\n",
+        '''    visit.verify_ranks(accelerator)
+    component_ddp = parameter_policy_requested and visit.world_size > 1
+    if parameter_policy_requested:
+        anima_ddp.bind(args, visit, accelerator)
+
+    def local_stage(name):
+        from contextlib import nullcontext
+        return anima_ddp.stage(accelerator, name) if component_ddp else nullcontext()
+
+    # A completed Component DDP checkpoint still needs the model-aware
+    # manifest and optimizer audits. Do not warm any finished assets.
+    if visit.finished and not component_ddp:
+''', "Anima DDP bind",
+    )
+    text = replace_once(text, "    if cache_latents:\n        vae.to(",
+                        "    if cache_latents and not visit.finished:\n        vae.to(", "Anima DDP finished cache")
+    # Surround local work only. The distributed cache and Visit Plan state
+    # publisher have their own collective failure protocols.
+    def wrap(stage: str, start: str, end: str) -> None:
+        nonlocal text
+        left = text.index(start)
+        right = text.index(end, left)
+        margin = start[:len(start) - len(start.lstrip())]
+        block = text[left:right]
+        text = replace_once(text, block, f'{margin}with local_stage("{stage}"):\n' + indent(block, "    "), stage)
+
+    wrap("load encoders", "    # Load tokenizers and set strategies\n", "    if cache_latents and not visit.finished:")
+    anchor = "    if cache_latents and not visit.finished:\n"
+    text = replace_once(text, anchor, '''    if component_ddp:
+        anima_ddp.bind_encoders(visit, accelerator, qwen3_text_encoder, vae, tokenize_strategy, weight_dtype)
+''' + anchor, "Anima DDP frozen encoder identity")
+    wrap("prepare VAE cache", "        vae.to(accelerator.device, dtype=weight_dtype)\n        vae.requires_grad_(False)",
+         "        train_dataset_group.new_cache_latents(")
+    wrap("release VAE", '        vae.to("cpu")\n        clean_memory_on_device(accelerator.device)\n',
+         "        accelerator.wait_for_everyone()\n")
+    wrap("create Component session", "    # Load DiT (MiniTrainDIT + optional LLM Adapter)\n",
+         "    train_dataloader = create_visit_dataloader(")
+    wrap("build scheduler", "    # lr scheduler\n", "    # Prepare with accelerator\n")
+    anchor = "    # Prepare with accelerator\n"
+    text = replace_once(text, anchor, '''    if component_ddp:
+        anima_ddp.before_prepare(args, visit, accelerator, parameter_policy_session, model=dit)
+
+''' + anchor, "Anima DDP ownership before wrapping")
+    wrap("finalize Component", "    if parameter_policy_session is not None:\n        parameter_policy_session.finalize_after_prepare(",
+         "    # Save-state compatibility marker." if "save_qwen3_mode_hook" in text else "    # resume\n")
+    wrap("resume Component", "    # resume\n", "    if args.fused_backward_pass:\n")
+    anchor = '    with local_stage("resume Component"):\n'
+    operands = "args, visit, accelerator, parameter_policy_session, optimizer, lr_scheduler"
+    text = replace_once(text, anchor, f'''    if component_ddp:
+        anima_ddp.after_prepare({operands}, model=dit)
+''' + anchor, "Anima DDP prepared ownership")
+    anchor = "    if args.fused_backward_pass:\n        # use fused optimizer"
+    text = replace_once(text, anchor, f'''    if component_ddp:
+        anima_ddp.after_resume({operands}, model=dit)
+        if visit.finished:
+            accelerator.print("Completed Visit Plan and Component state verified.")
+            accelerator.end_training()
+            return
+        window_finite = torch.ones((), dtype=torch.bool, device=accelerator.device)
+        window_sum = torch.zeros((), dtype=torch.float64, device=accelerator.device)
+        logged_total, logged_count = 0.0, 0
+
+''' + anchor, "Anima DDP restored ownership")
+
+    # Observe the objective before DDP/accumulation compensation. Do not
+    # average rank means or count a padding forward as a real sample.
+    text = replace_once(
+        text, "                loss = visit.loss(loss, batch)\n",
+        '''                if component_ddp and batch["visit_valid"]:
+                    window_sum.add_(loss.detach().sum(dtype=torch.float64))
+                loss = visit.loss(loss, batch)
+''', "Anima DDP local metric",
+    )
+    text = replace_once(
+        text, "            current_loss = loss.detach().item()\n",
+        '''            if component_ddp:
+                if not accelerator.sync_gradients:
+                    continue
+                torch.distributed.all_reduce(window_sum)
+                window_count = visit.schedule.window(batch["visit_batch"])[2]
+                window_value = window_sum.item()
+                window_sum.zero_()
+                current_loss = window_value / window_count
+                logged_total += window_value
+                logged_count += window_count
+            else:
+                current_loss = loss.detach().item()
+''', "Anima DDP global metric",
+    )
+    # A short final window contributes only its real samples to the
+    # running average. As upstream, this log covers the current invocation.
+    text = replace_once(
+        text, "            loss_recorder.add(epoch=epoch, step=step, loss=current_loss)\n",
+        "            loss_recorder.add(epoch=epoch, step=global_step if component_ddp else step, loss=current_loss)\n",
+        "Anima DDP successful update index",
+    )
+    text = replace_once(
+        text, "            avr_loss: float = loss_recorder.moving_average\n",
+        "            avr_loss: float = logged_total / logged_count if component_ddp else loss_recorder.moving_average\n",
+        "Anima DDP weighted running metric",
+    )
+    text = replace_once(
+        text, '            logs = {"loss/epoch": loss_recorder.moving_average, "epoch": epoch + 1}\n',
+        '''            epoch_loss = logged_total / logged_count if component_ddp else loss_recorder.moving_average
+            logs = {"loss/epoch": epoch_loss, "epoch": epoch + 1}
+''', "Anima DDP weighted epoch metric",
+    )
+    # Preserve upstream NaN recovery for legacy jobs. Here an invalid input
+    # or microbatch must abort the entire window before any child can step.
+    for name in ("latents", "noisy_model_input"):
+        text = replace_once(text, f"if torch.any(torch.isnan({name})):",
+                            f"if not component_ddp and torch.any(torch.isnan({name})):",
+                            f"Anima DDP finite {name}")
+    text = replace_once(
+        text, "                if not args.fused_backward_pass:\n",
+        f'''                if component_ddp:
+                    window_finite.logical_and_(torch.isfinite(loss.detach()))
+                    if accelerator.sync_gradients:
+                        checked_loss = torch.where(window_finite, loss.detach(), float("nan"))
+                        anima_ddp.step({operands}, checked_loss)
+                        window_finite.fill_(True)
+                elif not args.fused_backward_pass:
+''', "Anima DDP window update",
+    )
+    wrap("save step model", "                    if accelerator.is_main_process:\n                        anima_train_utils.save_anima",
+         "                    if args.save_state:\n")
+    wrap("save epoch model", "            if accelerator.is_main_process:\n                anima_train_utils.save_anima",
+         "\n\n")
+    return text
 
 
 def patch_anima_train(text: str) -> str:
@@ -287,7 +430,7 @@ def patch_anima_train(text: str) -> str:
 ''',
         "Anima Visit Plan final save",
     )
-    return text
+    return _component_ddp(text) if "make_legacy_scheduler_factory(" in text else text
 
 
 def patch_checkpoint_io(text: str) -> str:
