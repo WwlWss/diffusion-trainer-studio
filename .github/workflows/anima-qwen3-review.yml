@@ -585,7 +585,16 @@ jobs:
         run: python tools/apply_anima_parameter_policy_metadata_patch.py --check
 
       - name: Run existing Anima configuration regression tests
-        run: python -m unittest discover -s tests -p 'test_anima*.py' -v
+        shell: bash
+        run: |
+          # Visit Plan runs the DDP modules with Torch and browser dependencies.
+          host_tests=()
+          for test in tests/test_anima*.py; do
+            if [[ "$test" != tests/test_anima_ddp_*.py ]]; then
+              host_tests+=("$test")
+            fi
+          done
+          python -m unittest -v "${host_tests[@]}"
 
       - name: Semantic - complete effective-config contract
         run: python -m unittest tests.test_training_semantic_contract -v

@@ -96,9 +96,7 @@ jobs:
       - name: Verify mixed-source two-rank Gloo accumulation, resume and shared cache
         run: python -m unittest tests.test_visit_plan_mixed_ddp -v
       - name: Check Anima Component DDP admission, CLI and live meta routing
-        run: |
-          python -m unittest -v tests.test_anima_ddp_host
-          python -m unittest -v tests.test_anima_ddp_contract
+        run: python -m unittest -v tests.test_anima_ddp_contract tests.test_anima_ddp_host
       - name: Compare native two-rank Gloo updates against the independent window reference
         run: python -m unittest -v tests.test_anima_ddp_numerics
       - name: Exercise the generated Component trainer and resume in fresh processes
