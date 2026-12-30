@@ -74,7 +74,8 @@ class ComponentBrowser(unittest.IsolatedAsyncioTestCase):
                             return page.locator(".k-schema-item").filter(has=page.get_by_text(key, exact=True))
 
                         async def add_card(index):
-                            await field("gpu_ids").locator(".el-select").first.click()
+                            # The center of a selected chip can be its remove button.
+                            await field("gpu_ids").locator(".el-select input").first.press("Enter")
                             async with page.expect_response("**/training/preview") as preview:
                                 await page.locator("li.el-select-dropdown__item:visible").filter(
                                     has_text=f"GPU {index}:").first.click()
@@ -137,6 +138,28 @@ class ComponentBrowser(unittest.IsolatedAsyncioTestCase):
                         result = await asyncio.to_thread(cli_check, root, bundle, 2)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)["budget"], second)
+
+                        # Anima exposes loss settings through the custom TOML field.
+                        custom = field("ui_custom_params").locator("textarea").first
+                        if not await custom.is_visible():
+                            await field("其他高级设置").get_by_role("button", name="展开以编辑").click()
+                        async with page.expect_response("**/training/preview") as invalid:
+                            await custom.fill('loss_type = "huber"')
+                            await page.keyboard.press("Tab")
+                        blocked = (await (await invalid.value).json())["data"]
+                        self.assertFalse(blocked["runtime_ready"])
+                        self.assertIn("huber_schedule", " ".join(blocked["runtime_blockers"]))
+                        async with page.expect_response("**/training/visit-plan/preflight") as rejected:
+                            await page.get_by_role("button", name="预检 Visit Plan（不启动训练）").click()
+                        refusal = await (await rejected.value).json()
+                        self.assertEqual(refusal["status"], "fail")
+                        self.assertIn("constant", refusal["message"])
+                        await expect(body).to_contain_text("预检失败")
+                        async with page.expect_response("**/training/preview") as corrected:
+                            await custom.fill('loss_type = "huber"\nhuber_schedule = "constant"')
+                            await page.keyboard.press("Tab")
+                        self.assertTrue((await (await corrected.value).json())["data"]["runtime_ready"])
+                        self.assertEqual((await check())["optimizer_steps"], 4)
                         self.assertEqual(errors, [])
                         run.assert_not_called()
                     finally:
