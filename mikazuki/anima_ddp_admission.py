@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 from typing import Any
 
 from mikazuki.anima_finetune_config import ANIMA_FINETUNE_GUI_KEYS
@@ -79,6 +80,25 @@ def _schedule_blockers(cfg):
     return issues
 
 
+def _valid_constant_huber(cfg):
+    # Match the pinned Anima parser defaults and get_huber_threshold_if_needed.
+    c, scale = cfg.get("huber_c", 0.1), cfg.get("huber_scale", 1.0)
+    if any(type(v) not in (int, float) or v <= 0 for v in (c, scale)):
+        return False
+    try:
+        value = c * scale
+        # torch.full infers int64 for two integer TOML values. Both paths
+        # square the threshold before adding it to the squared residual.
+        if type(value) is int:
+            return value <= math.isqrt(2**63 - 1)
+        fp32 = struct.Struct("=f")
+        rounded = fp32.unpack(fp32.pack(value))[0]
+        square = fp32.unpack(fp32.pack(rounded * rounded))[0]
+        return math.isfinite(square) and square > 0
+    except OverflowError:
+        return False
+
+
 def anima_ddp_blockers(
     policy: Mapping[str, Any], *, train_type: str,
     effective_config: Mapping[str, Any], world_size: int,
@@ -101,8 +121,11 @@ def anima_ddp_blockers(
         issues.append("Anima Component DDP 的 loss_type 必须是 l1、l2、huber 或 smooth_l1。")
     # The pinned Anima loop passes no diffusion scheduler to the Huber
     # threshold helper. Its parser default ("snr") also needs a scheduler.
-    if loss_type in ("huber", "smooth_l1") and cfg.get("huber_schedule", "snr") != "constant":
-        issues.append('Anima Component DDP 使用 huber 或 smooth_l1 时，请显式设置 huber_schedule="constant"。')
+    if loss_type in ("huber", "smooth_l1"):
+        if cfg.get("huber_schedule", "snr") != "constant":
+            issues.append('Anima Component DDP 使用 huber 或 smooth_l1 时，请显式设置 huber_schedule="constant"。')
+        elif not _valid_constant_huber(cfg):
+            issues.append("huber_c 和 huber_scale 须为有限正数。两者乘积及其平方须在训练精度下保持为有限正数。")
     for key in ("ddp_static_graph", "ddp_gradient_as_bucket_view", "bucket_no_upscale"):
         try:
             strict_component_runtime_bool(cfg.get(key), field=key)

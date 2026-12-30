@@ -218,6 +218,8 @@ does not scale the learning rate. See the [walkthrough and CLI](visit-plan.md#an
 * Use `l2` (default) or `l1`. Both `huber` and `smooth_l1` require an explicit
   `huber_schedule="constant"`. The pinned Anima threshold helper has no noise
   scheduler for the default `snr` or for `exponential`.
+  Use positive numeric `huber_c` and `huber_scale` (defaults 0.1 and 1.0).
+  The threshold and its square must remain positive and finite in the loss calculation.
 * Each successful update logs the global mean loss over its real visits.
   The metric retains per-sample weights and masks and excludes padding and
   backward scaling. The progress and epoch averages weight each window by

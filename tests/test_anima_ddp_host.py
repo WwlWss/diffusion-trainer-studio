@@ -201,6 +201,24 @@ class HostDDP(unittest.TestCase):
             self.assertFalse(result["runtime_verified"])
             self.assertFalse(result["training_run"])
 
+    def test_constant_huber_bad_threshold_stops_preflight(self):
+        with TemporaryDirectory() as tmp, patch.object(api, "run_prepared_train") as launch:
+            root = Path(tmp)
+            plan = write_mixed_plan(root)
+            for loss, field, value in (("huber", "huber_c", 0.0), ("smooth_l1", "huber_scale", -1.0)):
+                opts = {"loss_type": loss, "huber_schedule": "constant", field: value}
+                raw = component(plan, qwen3=tmp, vae=tmp, ui_custom_params=toml.dumps(opts))
+                preview = self.success(api.preview_training_config, raw)
+                self.assertFalse(preview["runtime_ready"])
+                self.assertIn(field, " ".join(preview["runtime_blockers"]))
+                pre = request(api.preflight_visit_plan, BACKEND, raw)
+                self.assertEqual(pre.status, "fail")
+                self.assertIn(field, pre.message)
+                cli = cli_check(root, json.loads(preview["bundle"]), 2)
+                self.assertNotEqual(cli.returncode, 0)
+                self.assertIn(field, cli.stderr)
+            launch.assert_not_called()
+
     def test_loss_options_survive_import_and_gate_all_ddp_launch_paths(self):
         with (
             TemporaryDirectory() as tmp,

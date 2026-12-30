@@ -201,6 +201,28 @@ class Contracts(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Component checkpoint"):
                         check((children, state))
 
+    def test_constant_huber_threshold_bounds(self):
+        self.path.write_text(json.dumps(policy_for("B")), encoding="utf-8")
+        env = dict(WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", RANK="1", LOCAL_RANK="1")
+        with patch.dict(os.environ, env, clear=True):
+            for loss in ("huber", "smooth_l1"):
+                with patch.dict(vars(self.args), loss_type=loss, huber_schedule="constant"):
+                    anima_ddp.preflight(self.args, visit_trainer=True)
+                    for c, scale in ((0.05, 2.0), (1, 1)):
+                        with patch.dict(vars(self.args), huber_c=c, huber_scale=scale):
+                            anima_ddp.preflight(self.args, visit_trainer=True)
+                    invalid = ((0, 1), (-0.1, 1), (1, 0), (1, -0.1), (-1, -1), ("0.1", 1),
+                               (True, 1), (1, False), (float("inf"), 1), (0.1, float("nan")),
+                               (1e-30, 1e-30), (1e-12, 1e-12), (1e20, 1.0), (1e30, 1e30), (2**32, 1))
+                    for c, scale in invalid:
+                        with self.subTest(loss=loss, c=c, scale=scale), patch.dict(
+                            vars(self.args), huber_c=c, huber_scale=scale
+                        ), self.assertRaisesRegex(ValueError, "huber_c.*huber_scale"):
+                            anima_ddp.preflight(self.args, visit_trainer=True)
+            for loss in ("l1", "l2"):
+                with patch.dict(vars(self.args), loss_type=loss, huber_c=0, huber_scale=0):
+                    anima_ddp.preflight(self.args, visit_trainer=True)
+
     def test_direct_trainer_topology_and_fallback(self):
         policy = policy_for("B")
         self.path.write_text(json.dumps(policy), encoding="utf-8")
