@@ -32,6 +32,7 @@ tests/*
 !tests/test_visit_plan_mixed_ddp.py
 !tests/anima_ddp_*.py
 !tests/test_anima_ddp_*.py
+!tests/test_q35_*.py
 
 huggingface/hub/models*
 huggingface/hub/version_diffusers_cache.txt

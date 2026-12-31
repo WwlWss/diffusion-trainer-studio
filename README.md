@@ -25,6 +25,7 @@ Diffusion Trainer Studio (DTS) is a WebUI for LoRA training and full finetuning 
 | Train selected adapters, set different learning rates, or use Muon and AdamW in the same run | [Component training](#component-training) |
 | Give one image both a sentence and tags, sample them at a 70/30 ratio and shuffle only the tags | [Multi-Caption](#multi-caption) |
 | Schedule exact captions per exposure, including repeats, buckets and resumable cycles in Anima and SDXL full finetuning | [Visit Plan](docs/visit-plan.md) |
+| Experiment with offline Qwen3.5-4B conditioning on the 40-block Anima backbone | [Stage 0 text distillation](docs/anima-q35-stage0.md) and [read-only velocity checks](docs/anima-q35-validation.md) |
 
 [Supported models](#training-workflows) · [Installation and optional environments](#installation) · [Start the WebUI](#start-the-webui)
 

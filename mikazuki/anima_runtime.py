@@ -18,17 +18,19 @@ import subprocess
 import tarfile
 import uuid
 
+from mikazuki.anima_conditioning.contract import NATIVE, validate_legacy_config
 from mikazuki.anima_qwen_config import trainer_supports_qwen_training
 from mikazuki.anima_qwen_runtime import _extend_joint_block_swap_support
 from tools import apply_anima_multi_caption_patch as multi_patch
 from tools import apply_anima_parameter_policy_metadata_patch as metadata_patch
 from tools import apply_anima_parameter_policy_runtime_patch as parameter_policy_runtime_patch
+from tools import apply_anima_q35_patch as q35_patch
 from tools import apply_anima_qwen3_sd_scripts_patch as qwen_patch
 from tools import apply_anima_visit_plan_patch as visit_patch
 
 
 _CACHE_ROOT = Path("config") / "autosave" / "trainer-cache"
-_RUNTIME_REVISION = "anima-runtime-features-v3"
+_RUNTIME_REVISION = "anima-runtime-features-v4"
 _FEATURE_QWEN = "qwen3_joint"
 _FEATURE_MULTI = "multi_caption"
 _FEATURE_VISIT = "visit_plan"
@@ -38,6 +40,8 @@ _FEATURE_PARAMETER_POLICY_RUNTIME = "parameter_policy_runtime"
 
 def requested_runtime_features(prepared) -> tuple[str, ...]:
     features: list[str] = []
+    if prepared.train_type in {"anima-lora", "anima-finetune"}:
+        validate_legacy_config(prepared.config)
     if prepared.train_type in {"anima-lora", "anima-finetune"} and prepared.config.get("visit_plan_config"):
         if prepared.train_type != "anima-finetune":
             raise ValueError("visit_plan_config requires Anima full finetuning, not LoRA.")
@@ -69,6 +73,11 @@ def _cache_key(features: tuple[str, ...]) -> str:
     digest.update(_RUNTIME_REVISION.encode("ascii"))
     digest.update("\0".join(features).encode("ascii"))
     digest.update(Path(__file__).read_bytes())
+    if NATIVE in features:
+        digest.update(Path(q35_patch.__file__).read_bytes())
+        for helper in sorted(Path(__file__).with_name("anima_conditioning").glob("*.py")):
+            digest.update(helper.name.encode("utf-8"))
+            digest.update(hashlib.sha256(helper.read_bytes()).digest())
     if _FEATURE_VISIT in features:
         digest.update(Path(visit_patch.__file__).read_bytes())
         for name in ("visit_plan.py", "visit_plan_runtime.py", "visit_plan_index.py", "visit_latent_cache.py"):
@@ -93,12 +102,12 @@ def _cache_key(features: tuple[str, ...]) -> str:
     return digest.hexdigest()[:16]
 
 
-def _marker_payload(features: tuple[str, ...]) -> str:
-    return json.dumps(
-        {"revision": _RUNTIME_REVISION, "features": list(features)},
-        sort_keys=True,
-        separators=(",", ":"),
-    ) + "\n"
+def _marker_payload(features: tuple[str, ...], tree: Path) -> dict:
+    payload = {"revision": _RUNTIME_REVISION, "features": list(features)}
+    if NATIVE in features:
+        payload["staged"] = q35_patch.staged_digests(tree)
+        payload["cache_key"] = _cache_key(features)
+    return payload
 
 
 def _has_multi_capability(target: Path) -> bool:
@@ -175,9 +184,11 @@ def _is_valid_materialized_tree(target: Path, features: tuple[str, ...]) -> bool
         return False
     try:
         payload = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if payload != _marker_payload(features, target):
+            return False
+    except (OSError, ValueError):
         return False
-    if payload != {"revision": _RUNTIME_REVISION, "features": list(features)}:
+    if NATIVE in features and (target / "configs").exists():
         return False
     if _FEATURE_QWEN in features:
         trainer = target / "anima_train.py"
@@ -243,6 +254,7 @@ def materialize_anima_runtime_tree(
 ) -> Path:
     features = tuple(sorted(set(features)))
     unknown = set(features) - {
+        NATIVE,
         _FEATURE_QWEN,
         _FEATURE_MULTI,
         _FEATURE_VISIT,
@@ -251,6 +263,8 @@ def materialize_anima_runtime_tree(
     }
     if unknown:
         raise RuntimeError(f"Unknown Anima runtime features: {sorted(unknown)}")
+    if NATIVE in features and len(features) != 1:
+        raise ValueError("q35_native_v1 runs only in standalone Stage 0, without training features")
     if _FEATURE_VISIT in features and _FEATURE_MULTI in features:
         raise ValueError("visit_plan and multi_caption are mutually exclusive.")
     if not features:
@@ -295,6 +309,7 @@ def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
                 "--output",
                 str(archive),
                 qwen_patch.EXPECTED_SD_SCRIPTS_HEAD,
+                *(["--", ".", ":(exclude)configs"] if NATIVE in features else []),
             ],
             capture_output=True,
             text=True,
@@ -331,8 +346,11 @@ def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
         if _FEATURE_VISIT in features:
             _apply_patch_map(visit_patch.patch_files(temp))
 
+        if NATIVE in features:
+            _apply_patch_map(q35_patch.patch_files(temp))
+
         (temp / ".mikazuki-anima-runtime").write_text(
-            _marker_payload(features),
+            json.dumps(_marker_payload(features, temp), sort_keys=True, separators=(",", ":")) + "\n",
             encoding="utf-8",
         )
 

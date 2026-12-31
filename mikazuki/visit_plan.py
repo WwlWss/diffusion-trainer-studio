@@ -53,6 +53,8 @@ def validate_config(config: dict, train_type: str) -> None:
     for field in ("train_type", "page_train_type", "model_train_type"):
         _require(config.get(field) in (None, "", *names), f"this backend requires {field}={train_type}")
     if train_type == "anima-finetune":
+        from mikazuki.anima_conditioning.contract import validate_legacy_config
+        validate_legacy_config(config)
         _require(config.get("anima_training_mode") in (None, "", "finetune"),
                  "anima_training_mode must be finetune")
     _require(config.get("dataset_source") in (None, "", "visit_plan"),

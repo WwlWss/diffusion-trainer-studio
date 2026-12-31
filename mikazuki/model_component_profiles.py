@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Protocol
 
+from mikazuki.anima_conditioning.contract import NATIVE
+
 
 ParameterClass = Literal[
     "matrix_weight",
@@ -384,6 +386,11 @@ def _anima_full_classifier(alias: ParameterAliasLike) -> str | None:
         return None
 
     path = f".{_path(alias).lower()}."
+    # Never silently route new projections through an old blanket adapter policy.
+    if path.endswith(".llm_adapter.query_proj."):
+        return "dit.llm_adapter.query_proj"
+    if path.endswith(".llm_adapter.source_proj."):
+        return "dit.llm_adapter.source_proj"
     if ".llm_adapter." in path:
         return "dit.llm_adapter"
     if ".adaln_modulation" in path:
@@ -741,8 +748,26 @@ def list_model_component_profiles() -> tuple[ModelComponentProfile, ...]:
     return tuple(_PROFILES[key] for key in sorted(_PROFILES))
 
 
-def get_model_component_profile(train_type: str) -> ModelComponentProfile:
+_ANIMA_NATIVE_PROFILE = ModelComponentProfile(
+    "anima-finetune",
+    _merge_components(
+        {key: value for key, value in _ANIMA_FULL_COMPONENTS.items() if key != "qwen3"},
+        _components(
+            ("dit.llm_adapter.query_proj", "Query projection", "Native token embedding projection.", ("dit", "anima")),
+            ("dit.llm_adapter.source_proj", "Source projection", "Frozen text tower feature projection.", ("dit", "anima")),
+        ),
+    ),
+    _anima_full_classifier,
+    _eligibility_anima,
+)
+
+
+def get_model_component_profile(train_type: str, *, condition_type: str = "legacy") -> ModelComponentProfile:
     key = str(train_type or "").strip().lower()
+    if condition_type != "legacy":
+        if condition_type == NATIVE and key == "anima-finetune":
+            return _ANIMA_NATIVE_PROFILE
+        raise ValueError(f"Unsupported Component condition_type={condition_type!r} for {key!r}")
     profile = _PROFILES.get(key)
     if profile is None:
         raise ValueError(f"No Parameter Policy Model Component Profile is registered for {train_type!r}.")
@@ -872,7 +897,7 @@ def resolve_training_target_profile(
     train_type: str,
     effective_config: Mapping[str, Any],
 ) -> TrainingTargetProfile:
-    profile = get_model_component_profile(train_type)
+    profile = get_model_component_profile(train_type, condition_type=effective_config.get("condition_type", "legacy"))
     config = effective_config
 
     if profile.train_type in {"sd-lora", "sdxl-lora"}:
@@ -910,6 +935,10 @@ def resolve_training_target_profile(
 
     if profile.train_type == "anima-finetune":
         available = set(profile.components)
+        if profile is _ANIMA_NATIVE_PROFILE and _bool(
+            config.get("train_qwen3_text_encoder"), field="train_qwen3_text_encoder"
+        ):
+            raise ValueError("q35_native_v1 does not support joint text encoder training")
         if not _bool(
             config.get("train_qwen3_text_encoder"),
             field="train_qwen3_text_encoder",
