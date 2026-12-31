@@ -4,6 +4,12 @@ on:
     paths:
       - "**/*visit_plan*"
       - "mikazuki/anima_ddp*.py"
+      - "mikazuki/anima_var_config.py"
+      - "mikazuki/anima_conditioning/var_*.py"
+      - "tools/anima_var_*.py"
+      - "tools/run_anima_var_tests.py"
+      - "tests/test_var_*.py"
+      - "tests/var_*.py"
       - "mikazuki/anima_finetune*.py"
       - "mikazuki/parameter_policy*.py"
       - "mikazuki/parameter_routing.py"
@@ -105,6 +111,8 @@ jobs:
         run: python -m unittest -v tests.test_anima_ddp_faults
       - name: Check existing caption behavior
         run: python -m unittest tests.test_multi_caption_config tests.test_multi_caption_request_contract tests.test_multi_caption_safety tests.test_multi_caption_backend_matrix tests.test_multi_caption_runtime_parity -v
+      - name: Check variable text configuration, import and preflight
+        run: python -B -m tools.run_anima_var_tests gui
       - name: Check source switching and exports in Chromium
         if: runner.os == 'Linux'
         run: |
@@ -112,6 +120,7 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m unittest tests.test_visit_plan_gui_browser -v
           python -m unittest -v tests.test_anima_ddp_browser
+          python -B -m tools.run_anima_var_tests browser
       - name: Retain synthetic per-rank traces and numeric comparisons
         if: always()
         uses: actions/upload-artifact@v4

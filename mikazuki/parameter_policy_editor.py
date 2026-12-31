@@ -339,9 +339,10 @@ def normalize_parameter_policy_editor_state(config: dict) -> None:
 def _validate_policy_backend_components(
     policy: Mapping[str, Any],
     train_type: str,
+    condition_type: str = "legacy",
 ) -> None:
     backend = _backend_train_type(train_type)
-    expected = set(get_model_component_profile(backend).components)
+    expected = set(get_model_component_profile(backend, condition_type=condition_type).components)
     actual = set(policy.get("components", {}))
     if actual != expected:
         missing = sorted(expected.difference(actual))
@@ -418,9 +419,11 @@ def bootstrap_parameter_policy_editor(
 
     _backend_train_type(page_train_type)
 
+    variable = raw_config.get("condition_type") == "q35_native_var_v1"
+    condition = "q35_native_var_v1" if variable else "legacy"
     existing = _existing_component_editor_policy(raw_config)
     if existing is not None:
-        _validate_policy_backend_components(existing, page_train_type)
+        _validate_policy_backend_components(existing, page_train_type, condition)
         return rehydrate_parameter_policy_editor(existing)
 
     candidate = deepcopy(dict(raw_config))
@@ -428,6 +431,13 @@ def bootstrap_parameter_policy_editor(
         candidate.pop(key, None)
     candidate.pop("parameter_policy_config", None)
     candidate["optimization_mode"] = "standard"
+    if variable:
+        get_model_component_profile(_backend_train_type(page_train_type), condition_type=condition)
+        if candidate.get("train_qwen3_text_encoder"):
+            raise ValueError("The variable Qwen3.5 tower must stay frozen")
+        for name in ("condition_type", "q35_max_tokens", "q35_overflow",
+                     "q35_adapter_manifest", "q35_feature_manifest"):
+            candidate.pop(name, None)
 
     if resolve_backend is None:
         import mikazuki.app.api as legacy_api
@@ -440,6 +450,12 @@ def bootstrap_parameter_policy_editor(
         resolve_backend=resolve_backend,
     )
     _validate_bootstrap_optimizer_support(policy)
+    if variable:
+        rows = policy["components"]
+        rows.pop("qwen3", None)
+        for part in ("query_proj", "source_proj"):
+            rows[f"dit.llm_adapter.{part}"] = {"train": False}
+        _validate_policy_backend_components(policy, page_train_type, condition)
     return rehydrate_parameter_policy_editor(policy)
 
 
@@ -447,12 +463,14 @@ def parameter_policy_editor_preview(
     policy: Mapping[str, Any],
     train_type: str,
     runtime_blockers: Sequence[str] = (),
+    *,
+    condition_type: str = "legacy",
 ) -> dict[str, Any]:
     """Build a model-free component-level preview for the public GUI surface."""
 
     canonical = validate_parameter_policy(policy)
-    _validate_policy_backend_components(canonical, train_type)
-    metadata = parameter_policy_editor_metadata(train_type)
+    _validate_policy_backend_components(canonical, train_type, condition_type)
+    metadata = parameter_policy_editor_metadata(train_type, condition_type=condition_type)
     component_meta = {row["id"]: row for row in metadata["components"]}
 
     profiles = [

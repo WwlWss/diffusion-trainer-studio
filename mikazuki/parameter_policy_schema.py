@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 from mikazuki.parameter_policy_editor import parameter_policy_editor_metadata
+from mikazuki.anima_var_config import HIDDEN_CONTROLS, HIDDEN_PREFIXES, VAR_TYPE
 
 
 PARAMETER_POLICY_EDITOR_MARKER = "DTS_PARAMETER_POLICY_EDITOR_V1"
@@ -151,6 +152,61 @@ def parameter_policy_schema_fragment(train_type: str, *, condition_type: str = "
 ])"""
 
 
+def _anima_condition_editor(base: str, legacy: str) -> str:
+    """Keep legacy text controls and component rows out of the Stage 1 form."""
+    variable = parameter_policy_schema_fragment("anima-finetune", condition_type=VAR_TYPE)
+    return f"""(() => {{
+    const native = () => Schema.object({{condition_type: Schema.const("{VAR_TYPE}").required()}});
+    const names = new Set({json.dumps(HIDDEN_CONTROLS)});
+    const hidden = key => names.has(key) || {json.dumps(HIDDEN_PREFIXES)}.some(p=>key.startsWith(p));
+    const nativeWidgets = {{
+        vae_chunk_size: () => Schema.number().min(2).step(2).description("VAE 空间分块。留空保持不分块。"),
+        resolution: () => Schema.string().description("宽度或宽度,高度。混合分辨率必须填写，单档留空沿用计划尺寸。"),
+    }};
+    const filter = schema => {{
+        // The two modes share the clip threshold. A 0.1 step would reject
+        // valid CLI values such as 0.04 on either side of a mode switch.
+        if (schema.type === "object" && schema.dict.max_grad_norm) {{
+            schema.dict.max_grad_norm = Schema.number().min(0).default(1)
+                .description(schema.dict.max_grad_norm.meta.description);
+        }}
+        if (schema.type === "intersect" || schema.type === "union") {{
+            schema.list = schema.list.map(filter);
+        }} else if (schema.type === "object" && Object.keys(schema.dict).some(k=>hidden(k)||k in nativeWidgets)) {{
+            const keep = Object.entries(schema.dict).filter(([key]) => !hidden(key));
+            const active = Schema.object(Object.fromEntries(keep.map(([key,field]) =>
+                [key, key in nativeWidgets ? nativeWidgets[key]() : field])));
+            if (schema.meta.description && keep.length) active.description(schema.meta.description);
+            return Schema.union([Schema.intersect([native(), active]), schema]);
+        }}
+        return schema;
+    }};
+    return Schema.intersect([
+        Schema.object({{
+            condition_type: Schema.union(["legacy", "{VAR_TYPE}"]).default("legacy")
+                .description("文本条件。legacy 沿用 Qwen3 与 T5。实验性 Qwen3.5 仅支持 2.9B 全参、Visit Plan、Component 和 torch 注意力。")
+        }}).description("Anima 文本条件"),
+        Schema.union([
+            Schema.intersect([native(), Schema.object({{
+                q35_max_tokens: Schema.number().min(512).max(2048).step(1).default(2048)
+                    .description("长度上限含 EOS。短文本保留 512 槽位，长文本按实际长度扩展。超限拒绝，不截断。"),
+                q35_overflow: Schema.string().default("error").disabled().description("超限策略固定为 error，请先完成全文分词预检。"),
+                q35_adapter_manifest: Schema.string().role("filepicker", {{ type: "file" }})
+                    .description("选择从已对齐 Stage 0 迁移的可变长度 Adapter 清单。"),
+                q35_feature_manifest: Schema.string().role("filepicker", {{ type: "file" }})
+                    .description("请在独立环境用冻结的 Qwen3.5-4B-Base 单条无填充提取 E/H，再选择特征清单。停用原 Qwen3、T5 与旧文本缓存。")
+            }}).description("第一阶段可变文本长度（实验性）。优化器与学习率由 Component 管理，自动停用旧保存、元数据和外部日志选项。output_dir 必须选择 Git 仓库外的目录。按步及唯一一轮结束时保存完整 FP32 权重与续训状态。")]),
+            Schema.object({{}})
+        ]),
+        filter({base}),
+        Schema.union([
+            Schema.intersect([native(), {variable}]),
+            {legacy}
+        ])
+    ]);
+}})()"""
+
+
 def wrap_parameter_policy_editor(schema: str, train_type: str) -> str:
     """Intersect exactly one generated editor with an existing schema."""
 
@@ -161,6 +217,8 @@ def wrap_parameter_policy_editor(schema: str, train_type: str) -> str:
     if base.endswith(";"):
         base = base[:-1].rstrip()
     fragment = parameter_policy_schema_fragment(train_type)
+    if train_type == "anima-finetune":
+        return f"/* {PARAMETER_POLICY_EDITOR_MARKER} */\n" + _anima_condition_editor(base, fragment)
 
     return (
         f"/* {PARAMETER_POLICY_EDITOR_MARKER} */\n"

@@ -40,11 +40,26 @@ _PROMPT_FLAGS = ("--n", "--s", "--l", "--d", "--w", "--h")
 # backend gate opens.
 
 
+def decode_training_json(body: bytes):
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"重复的训练配置字段 {key}。")
+            obj[key] = value
+        return obj
+
+    return json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+
+
 def decode_training_request(body: bytes) -> tuple[str | None, dict]:
-    payload = json.loads(body.decode("utf-8"))
+    payload = decode_training_json(body)
     if not isinstance(payload, dict):
         raise ValueError("训练配置必须是 JSON object。")
     if isinstance(payload.get("config"), dict):
+        from mikazuki.anima_var_config import VAR_FIELDS
+        if VAR_FIELDS.intersection(payload):
+            raise ValueError("Qwen3.5 参数只能填写在 config 内。")
         return payload.get("train_type"), dict(payload["config"])
     return None, dict(payload)
 
@@ -231,6 +246,13 @@ def prepare_request_config(
     ))
     custom_overrides = parse_ui_custom_params(config.get("ui_custom_params"))
     nested_overrides = config.get("__ui_custom_overrides")
+    from mikazuki.anima_var_config import validate_condition_request
+
+    validate_condition_request(config, _page_backend(page_type, config), custom_overrides)
+    if nested_overrides is not None:
+        if not isinstance(nested_overrides, dict):
+            raise ValueError("__ui_custom_overrides 必须为 object。")
+        validate_condition_request(config, _page_backend(page_type, config), nested_overrides)
     if (
         reserved.intersection(config)
         or reserved.intersection(custom_overrides)

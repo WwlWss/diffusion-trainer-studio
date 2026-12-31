@@ -226,6 +226,23 @@ def normalize_var_config(
     if unexpected:
         raise ValueError(f"{VAR_TYPE} 不支持这些 Trainer 参数 " + ", ".join(sorted(unexpected)))
     _validate_training_options(result, effective=True)
+    # Canonicalize before fingerprinting. The legacy page discards inactive
+    # controls and supplies its own seed, worker, bucket and VAE defaults.
+    # Importing an otherwise identical CLI job must not change its identity.
+    for key in _OFF:
+        result.pop(key, None)
+    for key, value in (
+        ("seed", 0), ("max_data_loader_n_workers", 0), ("persistent_data_loader_workers", False),
+        ("enable_bucket", False), ("max_bucket_reso", 1024), ("alpha_mask", False),
+        ("vae_disable_cache", False), ("qwen_image_vae_2d", False),
+    ):
+        result.setdefault(key, value)
+    if not result.get("lr_scheduler_args"):
+        result.pop("lr_scheduler_args", None)
+    if result.get("weighting_scheme", "none") == "none":
+        result["weighting_scheme"] = "uniform"
+    if "max_grad_norm" in result:
+        result["max_grad_norm"] = float(result["max_grad_norm"])
     for key in ("resume", "pretrained_model_name_or_path", "vae", "output_dir", "output_name"):
         if key in result:
             _path(result, key, check=False)

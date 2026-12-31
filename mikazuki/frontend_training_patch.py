@@ -7,6 +7,7 @@ import json
 import re
 
 import mikazuki.training_pages as training_pages
+from mikazuki.anima_var_config import HIDDEN_CONTROLS, HIDDEN_PREFIXES
 from mikazuki.optimizer_profiles import list_optimizer_capabilities
 
 _LAYOUT_ASSET = "layout.96d49288.js"
@@ -17,6 +18,30 @@ _LAYOUT_ASSET = "layout.96d49288.js"
 _VISIT_PLAN_FORM = r"""__visitForm=(raw)=>{
     if(!raw || (t!=="anima-finetune" && t!=="sdxl-full")) return raw;
     const config={...raw};
+    if(t==="anima-finetune"){
+        const native=config.condition_type==="q35_native_var_v1";
+        if(native){
+            for(const key of Object.keys(config)){
+                if(__hiddenFields.includes(key) || __hiddenPrefixes.some(p=>key.startsWith(p))) delete config[key];
+            }
+            config.anima_text_encoder_cache_mode="off";
+        }else if(!config.condition_type || config.condition_type==="legacy"){
+            for(const key of ["condition_type","q35_max_tokens","q35_overflow","q35_adapter_manifest",
+                "q35_feature_manifest"]) delete config[key];
+        }
+        if(config.parameter_policy_components){
+            const rows={...config.parameter_policy_components};
+            const projections=["dit.llm_adapter.query_proj","dit.llm_adapter.source_proj"];
+            if(native){
+                delete rows.qwen3;
+                for(const key of projections) rows[key]??={train:false};
+            }else if(projections.some(k=>k in rows)){
+                for(const key of projections) delete rows[key];
+                rows.qwen3??={train:false};
+            }
+            config.parameter_policy_components=rows;
+        }
+    }
     const disk=t==="anima-finetune" ? config.anima_latent_cache_mode==="disk" : config.cache_latents_to_disk===true;
     if(config.dataset_source!=="visit_plan" || !disk) delete config.visit_latent_cache_dir;
     if(config.dataset_source==="visit_plan"){
@@ -34,7 +59,7 @@ _VISIT_PLAN_FORM = r"""__visitForm=(raw)=>{
         delete config.visit_plan_config;
     }
     return config;
-}"""
+}""".replace("__hiddenFields", json.dumps(HIDDEN_CONTROLS)).replace("__hiddenPrefixes", json.dumps(HIDDEN_PREFIXES))
 
 _VISIT_PLAN_UI = r"""
 const __visitPending=ref(false), __visitPreview=ref(null);
@@ -200,6 +225,13 @@ def patch_training_layout_js(content: str) -> str:
     )
 
     new_import = 'S=()=>{const _=document.createElement("input");_.type="file",_.accept=".toml,.json",_.onchange=m=>{const g=m.target.files[0],N=new FileReader;N.onload=async D=>{const V=D.target.result;try{let k=g.name.toLowerCase().endsWith(".json")?JSON.parse(V):TomlParse(V),U=await __trainingRequest("/api/training/rehydrate",k),B=U.data&&U.data.gui_state;if(!B||typeof B!=="object")throw new Error("导入结果缺少 gui_state");++__policyBootstrapGeneration.value,a.value=clone(B),ElMessage.success("\\u5BFC\\u5165\\u6210\\u529F"),await nextTick(),await __syncPolicyMode()}catch(k){console.log(k),ElMessage.error(k.message||"\\u5BFC\\u5165\\u5931\\u8D25")}},N.readAsText(g)},_.click()}'
+    # Preserve TOML int vs float and duplicate JSON keys through import.
+    # JSON.parse/TomlParse followed by JSON.stringify would erase both.
+    new_import = new_import.replace(
+        'let k=g.name.toLowerCase()',
+        'let k=t==="anima-finetune"?{format:"dts-training-text-v1",text:V,'
+        'kind:g.name.toLowerCase().endsWith(".json")?"json":"toml"}:g.name.toLowerCase()',
+    )
     content = _replace_span_once(
         content,
         'S=()=>{const _=document.createElement("input");',
