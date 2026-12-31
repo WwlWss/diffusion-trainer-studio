@@ -19,6 +19,7 @@ from mikazuki.anima_conditioning.features import digest
 from tests.anima_ddp_probe import run_pair
 from tests.var_train_fixture import make_fixture, synthetic
 from tests.var_train_rank import trace
+from tools import anima_var_features, anima_var_train
 from tools.anima_var_train import preflight, run
 
 
@@ -74,6 +75,74 @@ class Entry(unittest.TestCase):
             self.addCleanup(os.environ.pop, "ACCELERATE_USE_CPU", None)
         os.environ["ACCELERATE_USE_CPU"] = "true"
         torch.set_num_threads(1)
+
+    def test_empty_migration_never_runs_a_training_job(self):
+        with patch.object(anima_var_train, "_context", side_effect=AssertionError), \
+                patch.object(anima_var_train, "parse_config", side_effect=AssertionError), \
+                patch.object(var_training, "train", side_effect=AssertionError):
+            for opts in (["--migrate="], ["--migrate", ""], ["--migrate", "  \t"]):
+                with self.subTest(opts=opts), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    run(["--config_file", "unused.toml", *opts])
+                self.assertEqual(err.exception.code, 2)
+
+    def test_verify_and_preflight_report_current_subset_of_full_archive(self):
+        from mikazuki.anima_conditioning.var_schedule import budget
+        from mikazuki.anima_conditioning.var_scan import check_plan
+        from mikazuki.visit_plan import VisitPlan
+        from tests.var_feature_fixture import synthetic_encoder
+
+        path = variant(make_fixture(self.root), "small", max_train_steps=1)
+        cfg = toml.load(path)
+        manifest = Path(cfg["q35_feature_manifest"])
+        before = digest(manifest)
+        with VisitPlan(cfg["visit_plan_config"]) as plan:
+            expected = check_plan(plan, synthetic_encoder().tokenizer, required=budget(cfg))
+        verified = anima_var_features.run(["verify", "--config", str(path), "--manifest", str(manifest),
+                                           "--plan", cfg["visit_plan_config"]])
+        with synthetic():
+            report = preflight(cfg)
+        self.assertEqual(report["budget"]["scheduled_visits"], 4)
+        for scan in (verified, report["feature_scan"]):
+            self.assertEqual(scan["full"]["visits"], 20)
+            self.assertEqual(scan["archive_budget"], expected["full"])
+            self.assertEqual(scan["budget"], expected["budget"])
+        self.assertEqual(digest(manifest), before)
+
+    def test_adamw_eps_must_survive_float32_before_model_load(self):
+        for muon in (False, True):
+            path = make_fixture(self.root / str(muon), muon=muon, short_run=True)
+            cfg = toml.load(path)
+            policy = json.loads(Path(cfg["parameter_policy_config"]).read_text("utf-8"))
+            for eps in (0, 1e-50, 2.0**-150, 1e39):
+                policy["optimizer_profiles"]["adamw"]["args"]["eps"] = eps
+                with self.subTest(muon=muon, eps=eps), self.assertRaisesRegex(ValueError, "eps"):
+                    preflight(cfg, policy=policy)
+            self.assertFalse((path.parent / "out").exists())
+
+    def test_nonfinite_update_cannot_publish_or_log_a_success(self):
+        path = make_fixture(self.root, muon=False, cache="off", short_run=True)
+        original = var_training.component
+
+        def faulty(model, task):
+            optimizer, scheduler = original(model, task)
+            param = next(p for p in model.parameters() if p.requires_grad)
+            step = optimizer.step
+
+            def with_nan(*a, **kw):
+                result = step(*a, **kw)
+                with torch.no_grad():
+                    param.view(-1)[0] = float("nan")
+                return result
+
+            optimizer.step = with_nan
+            return optimizer, scheduler
+
+        with synthetic(), patch.object(var_training, "component", faulty), \
+                patch.object(var_training, "_log") as logged, \
+                self.assertRaisesRegex(RuntimeError, "nonfinite parameter after optimizer step"):
+            run(["--config_file", str(path)])
+        logged.assert_not_called()
+        self.assertFalse((path.parent / "out" / "first" / "step-00000001").exists())
 
     def test_tail_reaches_loss_parameters_and_startup_guard(self):
         reports = []

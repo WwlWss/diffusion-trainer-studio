@@ -122,6 +122,22 @@ class StageOne(unittest.TestCase):
         vf.export_features(path.with_name("tail.json"), altered, enc.tokenizer, lambda: enc)
         self.assertEqual(enc.calls, 4)
 
+    def test_smaller_reader_cannot_republish_a_full_manifest(self):
+        plan = self.plan(["a", "b", "a", "c"])
+        enc = synthetic_encoder()
+        saved = vf.export_features(self.manifest, plan, enc.tokenizer, lambda: enc)
+        before = vf.digest(self.manifest)
+        required = [(1, 2), (1, 0)]
+        with vf.FeatureStore(self.manifest, plan, required=required) as store:
+            self.assertEqual(store.header, saved)
+            self.assertEqual(store.scan["budget"]["unique"], 1)
+            self.assertEqual(store.scan["budget"]["visits"], 2)
+            self.assertEqual(store.scan["archive_budget"]["visits"], 4)
+        with self.assertRaisesRegex(ValueError, "another selection"):
+            vf.export_features(self.manifest, plan, enc.tokenizer, lambda: enc, required=required)
+        self.assertEqual(vf.digest(self.manifest), before)
+        self.assertEqual(enc.calls, 3)
+
     def test_interruption_concurrency_and_deduplication(self):
         plan = self.plan(["abc", "def", "abc", "ghi"])
         enc = synthetic_encoder()
@@ -136,8 +152,15 @@ class StageOne(unittest.TestCase):
             vf.export_features(self.manifest, plan, enc.tokenizer, lambda: enc)
         self.assertFalse(self.manifest.exists())
         self.assertEqual(enc.calls, 1)
-        with closing(sqlite3.connect(next(self.manifest.parent.glob("features-*.sqlite")))) as db:
-            first = db.execute("SELECT key,content,payload FROM records").fetchone()
+        # A lookup for the interrupted text may have created an empty
+        # second shard. Directory enumeration has no guaranteed order.
+        row = enc.tokenizer.tokenize("abc")
+        encoder_id = vf.fingerprint(enc.identity)
+        key = vf._key(encoder_id, row.text_sha256, row.ids_sha256, row.length)
+        shard = self.manifest.parent / f"features-{encoder_id}-{key[0]}.sqlite"
+        with closing(vf._readonly(shard)) as db:
+            first = db.execute("SELECT key,content,payload FROM records WHERE key=?", (key,)).fetchone()
+        self.assertIsNotNone(first)
 
         def worker(_):
             with VisitPlan(plan.manifest) as current:
@@ -147,7 +170,7 @@ class StageOne(unittest.TestCase):
             left, right = pool.map(worker, range(2))
         self.assertEqual(left, right)
         self.assertEqual(enc.calls, 3)
-        with closing(sqlite3.connect(next(self.manifest.parent.glob(f"features-*-{first[0][0]}.sqlite")))) as db:
+        with closing(vf._readonly(shard)) as db:
             self.assertEqual(first, db.execute("SELECT key,content,payload FROM records WHERE key=?",
                                                 (first[0],)).fetchone())
         self.assertEqual(len(list(self.manifest.parent.glob("index-*.sqlite"))), 1)

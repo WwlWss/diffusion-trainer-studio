@@ -4,12 +4,12 @@ import unittest
 
 GROUPS = {
     "q35": {"tokens": 7},
-    "storage": {"features": 7, "costs": 2},
+    "storage": {"features": 8, "costs": 2},
     "model": {"model": 5},
     "migration": {"migration": 4},
     "integration": {"integration": 1},
     "numerics": {"numerics": 1},
-    "train": {"train": 4},
+    "train": {"train": 8},
     "gui": {"gui": 7},
     "browser": {"browser": 1},
 }

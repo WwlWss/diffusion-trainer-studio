@@ -71,11 +71,15 @@ q35_adapter_manifest = "../artifacts/variable-adapter/manifest.json"
 & $DTS_PY -B -m tools.anima_var_train --config_file "$CFG" --preflight --world-size $WORLD --step-costs
 ```
 
-每步须确认退出码为 0 再继续。带 `--config` 的预算计算会用 Pillow 读取图像尺寸，并通过 Python 3.11 的 tomllib 或 Python 3.10 的 tomli 解析配置。词表也可随模型放置，使用 `--embedding-device same`。FP32 学生需使用 `--dtype fp32`。预检不代为提取、迁移或启动训练。迁移仅接受基座和编码身份一致的 `native_aligned` 或 `image_adapted`，逐项校验 119 个张量，保留源清单和权重。`initialized`、`source_calibrated`、teacher 和旧优化器不能直接进入这条训练路径。
+每步须确认退出码为 0 再继续。带 `--config` 时会读取整份计划的图像尺寸，并对预算内的资产读取文件内容、计算摘要。未限制步数时，这可能涉及全部资产。配置由 Python 3.11 的 tomllib 或 Python 3.10 的 tomli 解析。词表也可随模型放置，使用 `--embedding-device same`。FP32 学生需使用 `--dtype fp32`。预检不代为提取、迁移或启动训练。迁移仅接受基座和编码身份一致的 `native_aligned` 或 `image_adapted`，逐项校验 119 个张量，保留源清单和权重。`initialized`、`source_calibrated`、teacher 和旧优化器不能直接进入这条训练路径。
 
 特征只保存当前预算内的有效行。每个唯一位置的 BF16 E/H 共 10240 字节，另预留索引、ID、偏移、临时空间与余量。特征目录使用 SQLite 分片及独立索引，需要支持进程锁和同卷硬链接的本地存储。中断后用完全相同的提取命令继续。已发布清单不可覆盖。预算或计划改变时选择同一目录下的新清单名，匹配的原文记录可跨图像、尺寸和展示复用。旧 512 文本特征须重提取。磁盘 latent 缓存独立，兼容的图像条目可复用。
 
 预检标准输出含 `feature_scan`、`budget`、`step_costs` 和身份。`--step-costs` 另向标准错误流逐微批输出 JSON，记录 rank、窗口、图像桶、真实及占位行数、M、物理和有效键数、注意力工作量代理。同步等待及显存需实测，不能从这些计数直接推导。训练日志按全局窗口给出真实展示数、损失、裁剪前梯度范数和学习率。
+
+`verify` 和训练预检可复用同一计划中覆盖范围更大的特征清单。此时文本统计中的 `full` 为完整计划，`budget` 为本次调度范围，额外字段 `archive_budget` 为已发布的提取范围。`verified.features` 仅说明本次预算所需的特征校验通过。训练预检在 `feature_scan` 中展示这三项，顶层 `budget` 仍为图像调度预算。读取更小的子集不会重写特征清单。启动时各进程会逐条核对预算内的唯一特征，估算磁盘读取量时须计入这一步。
+
+`--migrate` 必须提供非空的源清单路径。可变长度模式下，活动 AdamW 配置（含 Muon 回退）要求 `eps` 转换为 FP32 后仍为正有限值。每次优化后都检查可训练参数，任一进程发现非有限值时，终止任务且不发布本次更新的断点。请保留上一个可用断点并排查参数和输入。
 
 ## 明确启动与恢复
 

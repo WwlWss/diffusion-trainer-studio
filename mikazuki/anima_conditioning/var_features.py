@@ -18,7 +18,7 @@ import torch
 
 from .features import canonical, check_output, digest, fingerprint, read_json, write_json
 from .qwen_loader import DTYPES
-from .var_scan import scan_plan, selection, update_digest
+from .var_scan import _Stats, scan_plan, selection, update_digest
 from .var_tokens import CAP, EOS, FLOOR, RESERVED, VOCAB, WIDTH, check_identity, token_digest
 
 
@@ -227,7 +227,7 @@ def export_features(manifest, plan, tokenizer, load_encoder, *, required=None):
         if manifest.exists():
             with FeatureStore(manifest, plan, cap=tokenizer.cap,
                               required=(v.id for i, v in enumerate(plan) if flags[i])) as store:
-                if store.scan != scan:
+                if store.header["scan"] != scan:
                     raise ValueError("immutable feature manifest already exists for another selection")
                 return store.header
         encoder = load_encoder()
@@ -301,14 +301,26 @@ class FeatureStore:
             raise
 
     def _verify(self, flags, verify):
+        # A larger, immutable archive can cover a smaller training job.
+        # Derive its selected statistics during the existing admission pass.
+        subset = sum(flags) != self.header["visits"]
+        selected = _Stats(self.scan["cap"]) if subset else None
         with closing(sqlite3.connect("")) as checked:
             checked.execute("CREATE TABLE seen (key TEXT PRIMARY KEY) WITHOUT ROWID")
             for i, visit in enumerate(self.plan):
                 if not flags[i]:
                     continue
                 entry = self._entry(visit)
-                if verify and checked.execute("INSERT OR IGNORE INTO seen VALUES(?)", (entry[3],)).rowcount:
+                if not verify and not subset:
+                    continue
+                first = checked.execute("INSERT OR IGNORE INTO seen VALUES(?)", (entry[3],)).rowcount
+                if selected is not None:
+                    text_sha, ids_sha, length = entry[:3]
+                    selected.add(visit, self.plan.variant(visit.root), length, text_sha, ids_sha, None, first)
+                if verify and first:
                     self._read(visit, entry)
+        if selected is not None:
+            self.scan = dict(self.scan, budget=selected.report(), archive_budget=self.scan["budget"])
 
     def _open(self):
         if self._pid != os.getpid():

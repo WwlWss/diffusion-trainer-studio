@@ -778,6 +778,14 @@ def parameter_policy_runtime_blockers(
     seen = set(blockers)
     for profile_name in sorted(referenced_profiles, key=str.casefold):
         profile = canonical["optimizer_profiles"][profile_name]
+        if (normalized_train_type == "anima-finetune" and effective_config is not None
+                and effective_config.get("condition_type") == "q35_native_var_v1"
+                and profile["type"] == "AdamW"):
+            # This backend uses FP32 master parameters. Under round-to-nearest
+            # even, half the smallest positive subnormal still rounds to zero.
+            eps = profile["args"].get("eps", 1e-8)
+            if type(eps) not in (int, float) or not 2.0**-150 < eps <= 3.4028234663852886e38:
+                blockers.append(f"{profile_name} 的 AdamW eps 必须在 FP32 下保持有限且大于零。")
         capability = get_optimizer_capability(profile["type"])
         if capability.component_support == "supported":
             continue

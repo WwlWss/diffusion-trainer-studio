@@ -80,9 +80,11 @@ def run(argv=None):
     if details and not inspect:
         parser.error("--step-costs requires --preflight")
     source = args.pop("migrate", None)
+    if source is not None and not source.strip():
+        parser.error("--migrate requires a nonempty Stage 0 manifest path")
     size = args.pop("world_size", None)
     cache = Path(__file__).resolve().parents[1] / "config/autosave/trainer-cache"
-    if inspect or source:
+    if inspect or source is not None:
         if int(os.environ.get("WORLD_SIZE", "1")) != 1:
             raise ValueError("run preflight or migration in one process")
         config = parse_config(path, args)

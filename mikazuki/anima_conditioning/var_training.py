@@ -324,6 +324,14 @@ def _run(context, task, model, optimizer, scheduler, start, restored_rng, direct
             norm = torch.nn.utils.clip_grad_norm_(trainable, args.max_grad_norm or math.inf, error_if_nonfinite=True)
             rates = scheduler.get_last_lr()
             optimizer.step()
+            # Match the original Component guard. Finite gradients do not
+            # guarantee that the optimizer left finite parameters.
+            maxima = torch._foreach_norm(trainable, math.inf)
+            if not torch.isfinite(torch.stack(maxima)).all().item():
+                raise RuntimeError("nonfinite parameter after optimizer step")
+        # No rank may advance its clock, log a successful update or save
+        # until the post-step check has succeeded on every rank.
+        with anima_ddp.stage(context, "scheduler " + where):
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             step += 1
