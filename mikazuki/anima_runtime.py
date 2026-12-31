@@ -34,6 +34,7 @@ _RUNTIME_REVISION = "anima-runtime-features-v4"
 _FEATURE_QWEN = "qwen3_joint"
 _FEATURE_MULTI = "multi_caption"
 _FEATURE_VISIT = "visit_plan"
+_VARIABLE = "q35_native_var_v1"
 _FEATURE_PARAMETER_POLICY_METADATA = "parameter_policy_metadata"
 _FEATURE_PARAMETER_POLICY_RUNTIME = "parameter_policy_runtime"
 
@@ -73,6 +74,18 @@ def _cache_key(features: tuple[str, ...]) -> str:
     digest.update(_RUNTIME_REVISION.encode("ascii"))
     digest.update("\0".join(features).encode("ascii"))
     digest.update(Path(__file__).read_bytes())
+    if _VARIABLE in features:
+        from tools import apply_anima_var_patch
+
+        root = Path(__file__).parent
+        files = [Path(apply_anima_var_patch.__file__), Path(visit_patch.__file__),
+                 root / "visit_plan_runtime.py", root / "visit_plan.py", root / "visit_latent_cache.py",
+                 root / "parameter_routing.py", root / "parameter_policy_runtime.py",
+                 root / "parameter_policy_torch.py", root / "model_component_profiles.py"]
+        files.extend(sorted((root / "anima_conditioning").glob("var_*.py")))
+        for path in files:
+            digest.update(path.name.encode())
+            digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
     if NATIVE in features:
         digest.update(Path(q35_patch.__file__).read_bytes())
         for helper in sorted(Path(__file__).with_name("anima_conditioning").glob("*.py")):
@@ -104,6 +117,12 @@ def _cache_key(features: tuple[str, ...]) -> str:
 
 def _marker_payload(features: tuple[str, ...], tree: Path) -> dict:
     payload = {"revision": _RUNTIME_REVISION, "features": list(features)}
+    if _VARIABLE in features:
+        payload["cache_key"] = _cache_key(features)
+        payload["staged"] = {
+            path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted((tree / "library").rglob("*.py"))
+        }
     if NATIVE in features:
         payload["staged"] = q35_patch.staged_digests(tree)
         payload["cache_key"] = _cache_key(features)
@@ -188,7 +207,7 @@ def _is_valid_materialized_tree(target: Path, features: tuple[str, ...]) -> bool
             return False
     except (OSError, ValueError):
         return False
-    if NATIVE in features and (target / "configs").exists():
+    if (NATIVE in features or _VARIABLE in features) and (target / "configs").exists():
         return False
     if _FEATURE_QWEN in features:
         trainer = target / "anima_train.py"
@@ -255,6 +274,7 @@ def materialize_anima_runtime_tree(
     features = tuple(sorted(set(features)))
     unknown = set(features) - {
         NATIVE,
+        _VARIABLE,
         _FEATURE_QWEN,
         _FEATURE_MULTI,
         _FEATURE_VISIT,
@@ -263,6 +283,8 @@ def materialize_anima_runtime_tree(
     }
     if unknown:
         raise RuntimeError(f"Unknown Anima runtime features: {sorted(unknown)}")
+    if _VARIABLE in features and len(features) != 1:
+        raise ValueError("Use the dedicated variable Anima trainer and Visit Plan data path")
     if NATIVE in features and len(features) != 1:
         raise ValueError("q35_native_v1 runs only in standalone Stage 0, without training features")
     if _FEATURE_VISIT in features and _FEATURE_MULTI in features:
@@ -293,6 +315,8 @@ def materialize_anima_runtime_tree(
 def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
     if _is_valid_materialized_tree(target, features):
         return target
+    if _VARIABLE in features and target.exists():
+        raise RuntimeError("Damaged variable Anima runtime. Choose a fresh cache root.")
 
     root = target.parent
     temp = root / f".{target.name}.{uuid.uuid4().hex}.tmp"
@@ -309,7 +333,7 @@ def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
                 "--output",
                 str(archive),
                 qwen_patch.EXPECTED_SD_SCRIPTS_HEAD,
-                *(["--", ".", ":(exclude)configs"] if NATIVE in features else []),
+                *(["--", ".", ":(exclude)configs"] if NATIVE in features or _VARIABLE in features else []),
             ],
             capture_output=True,
             text=True,
@@ -348,6 +372,15 @@ def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
 
         if NATIVE in features:
             _apply_patch_map(q35_patch.patch_files(temp))
+
+        if _VARIABLE in features:
+            from tools import apply_anima_var_patch
+
+            # The variable trainer owns Component and scheduling directly. Reuse
+            # the original Visit Plan image path, including deterministic flips.
+            dataset = temp / "library/dataset.py"
+            _apply_patch_map({dataset: visit_patch.patch_dataset(dataset.read_text(encoding="utf8"))})
+            _apply_patch_map(apply_anima_var_patch.patch_files(temp))
 
         (temp / ".mikazuki-anima-runtime").write_text(
             json.dumps(_marker_payload(features, temp), sort_keys=True, separators=(",", ":")) + "\n",

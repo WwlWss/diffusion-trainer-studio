@@ -33,6 +33,8 @@ tests/*
 !tests/anima_ddp_*.py
 !tests/test_anima_ddp_*.py
 !tests/test_q35_*.py
+!tests/test_var_*.py
+!tests/var_*.py
 
 huggingface/hub/models*
 huggingface/hub/version_diffusers_cache.txt
