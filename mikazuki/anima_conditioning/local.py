@@ -74,7 +74,7 @@ def check_device(spec):
 
 
 def check_native(identity):
-    from .qwen_loader import ENCODERS, DTYPES, LAYERS, NORMS
+    from .qwen_loader import BATCH_POLICY, ENCODERS, DTYPES, LAYERS, NORMS
     import re
     if (identity.get("encoder_id") not in ENCODERS or not identity.get("revision")
             or identity.get("layer_one_based") not in LAYERS or identity.get("dtype") not in DTYPES
@@ -86,3 +86,5 @@ def check_native(identity):
             or any(not re.fullmatch("[0-9a-f]{64}", identity.get(k, ""))
                    for k in ("tokenizer_sha256", "config_sha256", "weights_sha256", "extractor_sha256"))):
         raise ValueError("unsupported frozen native feature contract")
+    if identity.get("batch_policy") != BATCH_POLICY:
+        raise ValueError("unverified Qwen batch policy: re-extract native features and rebuild dependent artifacts")

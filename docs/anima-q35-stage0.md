@@ -44,7 +44,7 @@ stage doctor --base "$BASE" --device cuda
 stage split --selection "$P/approved.jsonl" --selection-sha256 "$SELECTION_ID" --out "$P/split"
 "$Q35_PY" -B -m tools.anima_q35_extract --split "$P/split" --model "$Q35" --revision "$REV" \
   --device cuda --embedding-device cpu --dtype bf16 --layer 32 --normalization post_final_norm \
-  --batch-size 4 --shard-size 64 --out "$P/native"
+  --batch-size 1 --shard-size 64 --out "$P/native"
 stage convert --base "$BASE" --base-id "$BASE_ID" --split "$P/split" --native "$P/native" --out "$P/s0"
 stage doctor --base "$BASE" --split "$P/split" --native "$P/native" --adapter "$P/s0"
 stage forward --split "$P/split" --native "$P/native" --base-id "$BASE_ID" --adapter "$P/s0" \
@@ -59,6 +59,13 @@ stage export-probes --split "$P/split" --teacher "$P/teacher" --base "$BASE" --s
 - 探针使用原图像侧 FP32，读取 AdaLN 后、q_proj 前的状态并验证重放。按 0.2/0.5/0.8 三档 sigma，时间步为原生 1000 刻度除以 1000。训练使用第 1/10/19/24/33/40 层，开发保留 5/14/22/28/36/39，锁定测试保留 4/12/21/26/34/38。每区默认按批准顺序取首个可信锚点，`--per-partition` 可提高数量。每个锚点抽 16 至 64 个位置，各分区的种子和位置互斥。合成 latent 只可用于流程核对。
 - 实图锚点可改用 `--latents FILE --latents-sha256 SHA`，格式与 [0B](anima-q35-validation.md) 的 `q35.latents.v1` 一致，0A 输入须覆盖训练和开发，可另提供锁定测试。仅允许所选清单的可信行。不同分区不得使用同一资产。0B 应另用仅含对应留出分区的文件。
 - 离线小库将有效 E/H、ID 和 offset 保存为独立分片。原始图像未读取，既有 latent 缓存不变。教师库单独保存 X、C、有效长度和可选 H。训练不缓存学生 C 或依赖学生权重的响应。不要将小库默认设置直接扩展到百万展示。
+
+### 单条前向与批量诊断
+
+- 冻结文本塔按每条有效长度分别前向，特征归档始终取无填充的单条 E/H。默认 `--batch-size 1`。分片大小、去重、Adapter 训练的 batch 和 micro 独立设置。
+- 需要排查批量差异时可显式设置 `--batch-size 2` 或更大。此时额外做多条前向，等长和异长都用单条 H 作相对误差基准。遇到超差，复用已计算的整批单条结果，当前编码器后续停止多条探测。显式诊断不会加快导出。非有限数、非法输入与嵌入不一致仍会报错。
+- `checked_equal_samples` 与 `checked_mixed_samples` 统计实际对照条数。`batch_mismatches` 表示超差条数，`single_fallback` 表示已停用批量探测，`bypassed_batch_samples` 表示此后跳过探测的多条请求中的样本数。旧字段 `equal_length_fallback` 仅保留异长探测超差的信号。容差内有差异也只写单条结果。
+- 新身份含 `batch_policy=singleton_unpadded_v1`。旧原生特征可以保留备查。进入新工具的蒸馏和验证前，请从原始分区重导，同时在新目录重建与原生编码器身份绑定的 Adapter、断点等产物。不得修改旧清单来补字段。此变更不涉及原版教师或图像 latent。
 
 ### 正式快照与有效输入检查
 
@@ -104,6 +111,6 @@ stage forward --adapter "$P/student" --base-id "$BASE_ID" --native "$P/native" -
 "$DTS_PY" -B -m tools.anima_q35_validate --self-test --out "$P/zero-b-check"
 ```
 
-[Stage 0 专项 CI](../.github/workflows/anima-q35-stage0.yml) 在 Windows 和 Ubuntu 上分别运行前两条命令。DTS 环境发现全部专项测试，仅允许跳过需要新版 Transformers 的两项 `HFSmall`。独立环境完整运行编码器和特征测试，包含这两项，禁止跳过。每个平台的基线为 61 项和 28 项通过，按日志中的 `Q35 PASS` 测试全名去重后共 63 项。两套环境均使用合成样本，无需下载模型权重。
+[Stage 0 专项 CI](../.github/workflows/anima-q35-stage0.yml) 在 Windows 和 Ubuntu 上分别运行前两条命令。DTS 环境发现全部专项测试，仅允许跳过需要新版 Transformers 的两项 `HFSmall`。独立环境完整运行编码器和特征测试，包含这两项，禁止跳过。每个平台的基线为 69 项和 36 项通过，按日志中的 `Q35 PASS` 测试全名去重后共 71 项。两套环境均使用合成样本，无需下载模型权重。
 
 CPU 合成回归使用原六层及缩窄图像通道的 40 层主干，包含独立进程重启。隔离环境另跑真正的随机小型 Qwen3.5 类与 4B meta 结构。不能替代预训练模型、完整显存峰值、真实图像盲评或多机多卡验证。

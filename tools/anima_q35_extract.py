@@ -31,7 +31,9 @@ def run(argv):
     parser.add_argument("--dtype", choices=tuple(DTYPES), default="bf16")
     parser.add_argument("--layer", choices=LAYERS, type=int, default=32)
     parser.add_argument("--normalization", choices=NORMS, default=NORMS[0])
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Use 1 for export. Larger groups also probe batch drift until a mismatch. "
+                             "Saved features always use unpadded single forwards.")
     parser.add_argument("--shard-size", type=int, default=128)
     args = parser.parse_args(argv)
     single_process()

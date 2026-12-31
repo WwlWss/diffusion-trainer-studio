@@ -6,8 +6,8 @@ from importlib.metadata import version
 import unittest
 
 
-# Minimum successful tests per module at 9ead28f. New tests run automatically.
-DTS = dict(adapter=6, distill=6, encoder=10, features=16, query=7, restart=1,
+# Minimum successful tests per module, including the singleton export regressions. New tests run automatically.
+DTS = dict(adapter=6, distill=6, encoder=18, features=16, query=7, restart=1,
            runtime=3, teacher=5, zero_b=7)
 HF_SMALL = {
     "test_q35_encoder.HFSmall.test_4b_structure_on_meta",

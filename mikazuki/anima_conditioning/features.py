@@ -289,7 +289,7 @@ def _token_signature(ids):
     return sha256(ids.contiguous().numpy().tobytes()).digest()
 
 
-def export_native(split_path, out, identity, extract, *, shard_size=128, batch_size=8):
+def export_native(split_path, out, identity, extract, *, shard_size=128, batch_size=1):
     return export_features(split_path, out, identity, extract, kind="native",
                            shard_size=shard_size, batch_size=batch_size)
 

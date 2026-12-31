@@ -25,7 +25,7 @@ def fixture(root, model):
     native_id = dict(encoder_id="Qwen/Qwen3.5-4B-Base", revision="synthetic", layer_one_based=32,
                      normalization="post_final_norm", token_policy="raw-eos-v1", dtype="fp32", max_length=512,
                      extractor_version="q35_native_v1", padding_side="right", chat_template=False, use_cache=False,
-                     add_special_tokens=False, eos_token_id=2, reserved_ids=[2],
+                     batch_policy="singleton_unpadded_v1", add_special_tokens=False, eos_token_id=2, reserved_ids=[2],
                      tokenizer_sha256="a"*64, config_sha256="b"*64, weights_sha256="c"*64, extractor_sha256="a"*64)
     teacher_id = dict(schema="q35.teacher.v1", base_id="d"*64, max_length=512, padding_side="right",
                       use_cache=False, core=CORE, dtype="torch.float32", reserved_ids=[2],
