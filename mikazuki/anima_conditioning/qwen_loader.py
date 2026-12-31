@@ -13,6 +13,7 @@ DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
 LAYERS = (24, 28, 32)
 NORMS = ("post_final_norm", "pre_final_norm")
 MAX_LENGTH = 512
+BATCH_POLICY = "singleton_unpadded_v1"
 
 # Ignore only known non-text subtrees of the official combined model. Everything
 # under the text namespace must match the instantiated bare tower exactly.
@@ -263,7 +264,7 @@ def local_tower(model, *, encoder_id, revision, device, embedding_device, dtype,
     identity = dict(
         encoder_id=encoder_id, revision=revision, config_sha256=_sha(root / "config.json"),
         weights_sha256=_group_hash(files + index), **policy,
-        token_policy="raw-eos-v1", max_length=MAX_LENGTH, add_special_tokens=False,
+        token_policy="raw-eos-v1", batch_policy=BATCH_POLICY, max_length=MAX_LENGTH, add_special_tokens=False,
         chat_template=False, padding_side="right", positions="zero-based-text", use_cache=False,
         dtype=dtype, layer_one_based=layer, normalization=normalization, attention="sdpa",
         extractor_version="q35_native_v1", extractor_sha256=code_hash, torch=str(torch.__version__),

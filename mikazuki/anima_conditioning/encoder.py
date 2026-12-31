@@ -1,7 +1,6 @@
 """Single-tokenizer, frozen native Anima conditioning features for stage 0."""
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
@@ -83,6 +82,8 @@ class NativeEncoder:
             tower_device=str(self.device), embedding_device=str(self.table.weight.device),
             atol=self.tol[0], rtol=self.tol[1], ids_max_abs=None, padding_max_abs=None,
             checked_mixed_samples=0, equal_length_fallback=False,
+            checked_equal_samples=0, equal_max_abs=None, batch_close_not_exact=0,
+            batch_mismatches=0, single_fallback=False, bypassed_batch_samples=0,
         )
 
     def tokenize(self, text, *, key="prompt"):
@@ -147,30 +148,35 @@ class NativeEncoder:
                 for i, (row, length) in enumerate(zip(rows, lengths))]
 
     def _checked(self, rows):
-        groups = defaultdict(list)
-        for i, row in enumerate(rows):
-            groups[len(row.ids)].append(i)
-        if len(groups) == 1:
-            return self._batch(rows)
+        # Unpadded singleton forwards are the canonical features for both
+        # offline export and inference. Reuse them even on a near match:
+        # batch shape, sharding and call history must not select the value of H.
+        singles = [self._batch([row])[0] for row in rows]
+        if len(rows) == 1:
+            return singles
         d = self.diagnostics
-        if not d["equal_length_fallback"]:
-            mixed = self._batch(rows)
-            # Compare all valid rows against independent, unpadded forwards.
-            # On a kernel mismatch discard the mixed batch and stay grouped.
-            for i, row in enumerate(rows):
-                single = self._batch([row])[0]
-                d["checked_mixed_samples"] += 1
-                if not self._compare(single["h"], mixed[i]["h"], "padding_max_abs"):
-                    d["equal_length_fallback"] = True
-                    break
-            else:
-                return mixed
-        grouped = [None] * len(rows)
-        for group in groups.values():
-            output = self._batch([rows[i] for i in group])
-            for i, item in zip(group, output):
-                grouped[i] = item
-        return grouped
+        if d["single_fallback"]:
+            d["bypassed_batch_samples"] += len(rows)
+            return singles
+
+        # Multi-row requests probe the kernel only until the first bad batch.
+        # An equal-length group can drift even without a single padding token.
+        equal = len({len(row.ids) for row in rows}) == 1
+        count = "checked_equal_samples" if equal else "checked_mixed_samples"
+        peak = "equal_max_abs" if equal else "padding_max_abs"
+        for candidate, reference in zip(self._batch(rows), singles, strict=True):
+            if not torch.equal(candidate["e"], reference["e"]):
+                raise ValueError("Qwen batch embedding differs from single lookup")
+            d[count] += 1
+            # allclose uses the second operand as the relative reference.
+            if not self._compare(candidate["h"], reference["h"], peak):
+                d["batch_mismatches"] += 1
+                d["single_fallback"] = True
+                # Preserve the previous diagnostic for mixed-batch consumers.
+                d["equal_length_fallback"] = not equal
+            elif not torch.equal(candidate["h"], reference["h"]):
+                d["batch_close_not_exact"] += 1
+        return singles
 
     @torch.inference_mode(False)
     @torch.no_grad()

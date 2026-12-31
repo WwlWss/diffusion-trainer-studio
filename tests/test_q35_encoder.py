@@ -142,6 +142,99 @@ class Tokens(unittest.TestCase):
             native(tower).encode("", key="broken")
 
 
+class BatchShape(unittest.TestCase):
+    """Make a shape-dependent perturbation reproducible even on CPU."""
+
+    @staticmethod
+    def instrument(enc, delta, last_only=False):
+        original = enc._batch
+        calls = []
+
+        def forward(rows):
+            result = original(rows)
+            calls.append(len(rows))
+            for i, value in enumerate(result):
+                value["h"].zero_()
+                if len(rows) > 1 and (not last_only or i == len(rows) - 1):
+                    value["h"][-1, 0] = delta
+            return result
+
+        enc._batch = forward
+        return calls
+
+    def test_equal_length_drift_and_late_bad_row(self):
+        enc = native()
+        calls = self.instrument(enc, 1., last_only=True)
+        out = enc.extract([("a", "ab"), ("b", "cd")])
+        self.assertEqual(calls, [1, 1, 2])
+        self.assertEqual(enc.diagnostics["checked_equal_samples"], 2)
+        self.assertEqual(enc.diagnostics["batch_mismatches"], 1)
+        self.assertTrue(enc.diagnostics["single_fallback"])
+        self.assertEqual(enc.diagnostics["equal_max_abs"], 1.)
+        self.assertEqual(out[-1]["h"][-1, 0], 0.)
+        enc.extract([("c", ""), ("d", "cd")])
+        self.assertEqual(calls, [1, 1, 2, 1, 1])
+
+    def test_mixed_failure_bypasses_equal_length_groups(self):
+        enc = native()
+        calls = self.instrument(enc, 1.)
+        batch = [("a", "aa"), ("b", ""), ("c", "bb")]
+        result = enc.extract(batch)
+        self.assertTrue(enc.diagnostics["single_fallback"])
+        self.assertTrue(enc.diagnostics["equal_length_fallback"])
+        self.assertEqual(enc.diagnostics["checked_mixed_samples"], 3)
+        self.assertEqual([len(r["ids"]) for r in result], [3, 1, 3])
+        result += enc.extract([batch[2], batch[0]])
+        self.assertTrue(all(r["h"][-1, 0] == 0. for r in result))
+        self.assertEqual(calls, [1, 1, 1, 3, 1, 1])
+        self.assertEqual(enc.diagnostics["bypassed_batch_samples"], 2)
+        self.assertEqual(enc.diagnostics["samples"], 5)
+
+    def test_swaps_duplicates_truncation_and_blank(self):
+        enc = native()
+        texts = ["a"*511, "b"*512, "a"*511, "", "abc", "abc"]
+        refs = [enc.encode(t) for t in texts]
+        batch = list(enumerate(texts))
+        for group in (batch[:3], batch[::-1], batch[4:]):
+            for (i, _), value in zip(group, enc.extract(group), strict=True):
+                for field in ("e", "h", "ids", "offsets"):
+                    self.assertTrue(torch.equal(value[field], refs[i][field]))
+                self.assertEqual(value["truncated"], refs[i]["truncated"])
+
+    def test_relative_tolerance_uses_single_as_reference(self):
+        enc = native(Tower().bfloat16())
+        value = 0.0322265625  # BF16, passes the reversed comparison only.
+        self.instrument(enc, value)
+        a, b = torch.tensor([value]), torch.tensor([0.])
+        self.assertTrue(torch.allclose(b, a, atol=.03125, rtol=.03125))
+        self.assertFalse(torch.allclose(a, b, atol=.03125, rtol=.03125))
+        enc.extract([("a", "aa"), ("b", "bb")])
+        self.assertEqual(enc.diagnostics["batch_mismatches"], 2)
+
+    def test_close_difference_always_publishes_single(self):
+        enc = native(Tower().bfloat16())
+        calls = self.instrument(enc, .015625)
+        for _ in range(2):
+            rows = enc.extract([("a", "a"), ("b", "b")])
+            self.assertTrue(all(r["h"][-1, 0] == 0. for r in rows))
+        self.assertEqual(enc.diagnostics["batch_close_not_exact"], 4)
+        self.assertFalse(enc.diagnostics["single_fallback"])
+        self.assertEqual(calls, [1, 1, 2]*2)
+
+    def test_batch_errors_are_not_silently_accepted(self):
+        enc = native()
+        original = enc._hidden
+
+        def broken(mask, **kw):
+            h = original(mask, **kw)
+            return h if h.size(0) == 1 else h * torch.nan
+
+        enc._hidden = broken
+        with self.assertRaisesRegex(ValueError, "invalid Qwen"):
+            enc.extract([("a", "a"), ("b", "b")])
+        self.assertFalse(enc.diagnostics["single_fallback"])
+
+
 class Snapshot(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -173,6 +266,46 @@ class Snapshot(unittest.TestCase):
     def load(self, **kwargs):
         with patch.object(qwen_loader, "_make_model", self.make):
             return NativeEncoder.from_local(self.model, revision="local-fixture", device="cpu", **kwargs)
+
+    def test_archives_require_single_policy(self):
+        from mikazuki.anima_conditioning.local import check_native
+        identity = dict(self.load().identity)
+        check_native(identity)
+        self.assertEqual(identity.pop("batch_policy"), "singleton_unpadded_v1")
+        for legacy in (identity, dict(identity, batch_policy="unverified")):
+            with self.assertRaisesRegex(ValueError, "batch policy"):
+                check_native(legacy)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                self.load(expected_identity=legacy)
+
+    def test_export_cli_single_default_and_grouping_invariance(self):
+        selection = self.root / "selection.jsonl"
+        texts = ["aa", "bb", "a", "abc", "bb"]
+        selection.write_text("\n".join(json.dumps(dict(key=str(i), caption=t, family="f",
+                                                      split="dev", trusted=False))
+                                       for i, t in enumerate(texts)))
+        split = self.root / "split"
+        features.import_split(selection, split, selection_sha256=features.digest(selection))
+        previous = None
+        for i, flags in enumerate(([], ["--batch-size", "2"], ["--batch-size", "8", "--shard-size", "3"])):
+            out = self.root / f"output-{i}"
+            args = ["--split", str(split), "--out", str(out), "--model", str(self.model),
+                    "--revision", "fixture", "--device", "cpu", "--dtype", "fp32", *flags]
+            enc = self.load(dtype="fp32")
+            calls = BatchShape.instrument(enc, 1.)
+            with patch.object(NativeEncoder, "from_local", return_value=enc):
+                summary = cli.run(args)
+            self.assertEqual(summary["diagnostics"]["single_fallback"], bool(flags))
+            self.assertEqual(calls.count(1), 4)
+            if not flags:
+                self.assertEqual(calls, [1]*4)
+            store = features.FeatureStore(out, "native", features.read_split(split))
+            if previous is not None:
+                self.assertEqual(store.encoder_id, previous.encoder_id)
+                for k in map(str, range(len(texts))):
+                    for field in ("ids", "offsets", "e", "h"):
+                        self.assertTrue(torch.equal(store[k][field], previous[k][field]))
+            previous = store
 
     def test_frozen_local_strict_weights_and_identity(self):
         enc = self.load()
