@@ -30,6 +30,10 @@ LAUNCHER_FIELDS = frozenset({
     "machine_rank", "world_size", "local_world_size", "rank", "local_rank",
     "distributed_type", "multi_gpu", "dts_anima_ddp_world_size",
 })
+ANIMA_SCHEDULERS = (
+    "constant", "constant_with_warmup", "linear", "cosine", "cosine_with_restarts",
+    "polynomial", "inverse_sqrt", "cosine_with_min_lr", "warmup_stable_decay", "piecewise_constant",
+)
 
 
 def _accelerate_blockers(cfg: Mapping[str, Any]) -> list[str]:
@@ -150,10 +154,7 @@ def anima_ddp_blockers(
     aliases = sorted(ANIMA_FINETUNE_GUI_KEYS.intersection(cfg) - {"anima_text_encoder_cache_mode"})
     if aliases:
         issues.append(f"训练 TOML 不能使用界面字段 {', '.join(aliases)}，请重新导出有效配置。")
-    if cfg.get("lr_scheduler_type") or cfg.get("lr_scheduler", "constant") not in (
-        "constant", "constant_with_warmup", "linear", "cosine", "cosine_with_restarts",
-        "polynomial", "inverse_sqrt", "cosine_with_min_lr", "warmup_stable_decay", "piecewise_constant",
-    ):
+    if cfg.get("lr_scheduler_type") or cfg.get("lr_scheduler", "constant") not in ANIMA_SCHEDULERS:
         issues.append("Component DDP 请清空 lr_scheduler_type，选择兼容 AdamW/Muon 的内置 lr_scheduler。")
     forbidden = PARAMETER_POLICY_QUALIFICATION_BLOCKER_FIELDS | {
         "train_qwen3_text_encoder", "train_text_encoder", "train_vae", "use_fsdp",
@@ -182,7 +183,9 @@ def anima_ddp_blockers(
             issues.append("parameter_policy_config hash 与策略内容不一致，请重新导出配置。")
 
     components = canonical["components"]
-    expected = set(get_model_component_profile(train_type).components)
+    expected = set(get_model_component_profile(
+        train_type, condition_type=cfg.get("condition_type") or "legacy",
+    ).components)
     if expected != set(components):
         issues.append("请使用 Anima 全参完整组件表。缺少或未知组件: " + ", ".join(sorted(expected ^ set(components))))
     if components.get("qwen3", {}).get("train"):

@@ -479,7 +479,7 @@ def _non_anima_policy_structure_and_target_blockers(
     registered Component Profile and the compiled trainer target.
     """
 
-    profile = get_model_component_profile(train_type)
+    profile = get_model_component_profile(train_type, condition_type=effective_config.get("condition_type", "legacy"))
     expected = set(profile.components)
     actual = set(canonical["components"])
 
@@ -722,7 +722,8 @@ def parameter_policy_runtime_blockers(
                         )
                     )
                     blockers.extend(admission.runtime_blockers)
-        if normalized_train_type not in {"anima-lora", "anima-finetune"}:
+        if (normalized_train_type not in {"anima-lora", "anima-finetune"}
+                or effective_config.get("condition_type") == "q35_native_var_v1"):
             blockers.extend(
                 _non_anima_policy_structure_and_target_blockers(
                     canonical,
