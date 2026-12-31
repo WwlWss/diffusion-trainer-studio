@@ -39,6 +39,7 @@ _PATH_FIELDS = {
     "network_weights", "dataset_config", "visit_plan_config", "visit_latent_cache_dir",
     "in_json", "vae", "ae", "t5xxl", "clip_l",
     "qwen3", "prompt_file", "llm_adapter_path", "t5_tokenizer_path", "conditioning_data_dir",
+    "q35_adapter_manifest", "q35_feature_manifest",
 }
 _FLOAT_FIELDS = {
     "learning_rate", "unet_lr", "text_encoder_lr", "learning_rate_te",

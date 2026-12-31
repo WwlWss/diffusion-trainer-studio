@@ -17,7 +17,7 @@ from mikazuki.parameter_policy_admission import (
     ComponentAdmission, assess_component_training_admission,
 )
 from mikazuki.parameter_policy_matrix import PARAMETER_POLICY_RUNTIME_TRAIN_TYPES
-from mikazuki.training_config import RequestAdmissionIntent, prepare_training_config
+from mikazuki.training_config import PAGE_BACKEND_MAP, RequestAdmissionIntent, prepare_training_config
 from mikazuki.training_gui_args import parse_ui_custom_params
 
 
@@ -27,15 +27,15 @@ REQUEST = (ROOT / "mikazuki" / "training_request.py").read_text(encoding="utf-8"
 
 def _load_prepare_request_config(**overrides):
     tree = ast.parse(REQUEST, filename="mikazuki/training_request.py")
-    function = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "prepare_request_config"
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    module = ast.Module(
+        body=[functions["_page_backend"], functions["prepare_request_config"]],
+        type_ignores=[],
     )
-    module = ast.Module(body=[function], type_ignores=[])
     ast.fix_missing_locations(module)
 
     namespace = {
+        "PAGE_BACKEND_MAP": PAGE_BACKEND_MAP,
         "train_utils": SimpleNamespace(fix_config_types=lambda config: None),
         "normalize_parameter_policy_editor_state": lambda config: None,
         "build_parameter_policy_sidecar": lambda config, page_type: (None, {}, None),

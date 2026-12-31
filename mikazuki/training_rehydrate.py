@@ -142,6 +142,12 @@ def rehydrate_trainer_config(
     state yields an equivalent trainer configuration.
     """
     from mikazuki.diffsynth_standard import TRAIN_TYPES, standard_config
+    from mikazuki.anima_var_config import VAR_TYPE, normalize_var_config, validate_condition_request
+
+    validate_condition_request(effective_config, page_train_type,
+                               parse_ui_custom_params(effective_config.get("ui_custom_params")))
+    if effective_config.get("condition_type") == VAR_TYPE:
+        effective_config = normalize_var_config(effective_config, train_type=page_train_type)
 
     if page_train_type in TRAIN_TYPES:
         if sidecars:
@@ -191,8 +197,16 @@ def rehydrate_trainer_config(
         # Lazy import avoids training_config -> training_gui_semantics ->
         # training_rehydrate -> parameter_policy_editor ->
         # parameter_policy_bootstrap -> training_config during module startup.
-        from mikazuki.parameter_policy_editor import rehydrate_parameter_policy_editor
+        from mikazuki.parameter_policy_editor import parameter_policy_editor_preview, rehydrate_parameter_policy_editor
 
+        # Do not let the UI's mode-switch cleanup silently remap an imported
+        # legacy policy to the two projections (or drop the projections).
+        if page_train_type == "anima-finetune" and (
+            config.get("condition_type") == VAR_TYPE
+            or any(k.startswith("dit.llm_adapter.") for k in policy["components"])
+        ):
+            parameter_policy_editor_preview(policy, page_train_type,
+                                            condition_type=config.get("condition_type", "legacy"))
         parameter_policy_gui = rehydrate_parameter_policy_editor(policy)
     else:
         # Standard rehydrate remains byte-for-byte semantic surface unchanged;

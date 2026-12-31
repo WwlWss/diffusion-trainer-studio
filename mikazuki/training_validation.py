@@ -86,7 +86,12 @@ def validate_prepared_config(
     if not ok:
         raise ValueError(message)
 
-    if prepared.train_type in {"anima-lora", "anima-finetune"}:
+    from mikazuki.anima_var_config import VAR_TYPE, normalize_var_config
+
+    if config.get("condition_type") == VAR_TYPE:
+        normalize_var_config(config, train_type=prepared.train_type, check_paths=True)
+        required = (("vae", "Qwen-Image VAE"),)
+    elif prepared.train_type in {"anima-lora", "anima-finetune"}:
         required = (("qwen3", "Qwen3-0.6B"), ("vae", "Qwen-Image VAE"))
     elif prepared.train_type == "flux-lora":
         required = (("ae", "Flux AE"), ("t5xxl", "T5-XXL"), ("clip_l", "CLIP-L"))

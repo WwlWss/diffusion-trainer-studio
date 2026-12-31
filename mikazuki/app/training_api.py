@@ -16,6 +16,7 @@ from fastapi.concurrency import run_in_threadpool
 import mikazuki.app.api as legacy_api
 from mikazuki.anima_effective_config import materialize_anima_launch_side_effects
 from mikazuki.anima_runtime import prepare_runtime_trainer
+from mikazuki.anima_var_config import VAR_TYPE, VAR_FIELDS, TRAINER as VAR_TRAINER
 from mikazuki.app.models import APIResponseFail, APIResponseSuccess
 from mikazuki.frontend_training_patch import install_frontend_training_patch
 from mikazuki.log import log
@@ -32,6 +33,7 @@ from mikazuki.training_config import (
 from mikazuki.training_launcher import run_prepared_train
 from mikazuki.training_rehydrate import rehydrate_trainer_config
 from mikazuki.training_request import (
+    decode_training_json,
     decode_training_request,
     materialize_sidecars,
     prepare_request_config,
@@ -87,7 +89,7 @@ def _decode_training_admission_request(
     if type(purpose) is not str or purpose not in {"preview", "export", "start"}:
         raise ValueError("Unknown training Admission request purpose.")
     try:
-        payload = json.loads(body.decode("utf-8"))
+        payload = decode_training_json(body)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Training request must contain valid UTF-8 JSON.") from exc
     if not isinstance(payload, dict):
@@ -108,6 +110,8 @@ def _decode_training_admission_request(
         return None, dict(payload), RequestAdmissionIntent()
 
     raw_config = payload["config"]
+    if VAR_FIELDS.intersection(payload):
+        raise ValueError("Qwen3.5 参数只能填写在 config 内。")
     if "sd3_reproducible" in payload:
         raise ValueError("sd3_reproducible belongs inside the training config.")
     if {"experimental_full_bf16_ack", "admission_intent", "admission"}.intersection(raw_config):
@@ -156,16 +160,21 @@ def _prepared_parameter_policy_preview(prepared) -> dict | None:
         policy,
         prepared.train_type,
         prepared.runtime_blockers,
+        **({"condition_type": VAR_TYPE} if prepared.config.get("condition_type") == VAR_TYPE else {}),
     )
 
 
 def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
     """Summarize effective options. Only explicit preflight reads the plan."""
     config = prepared.config
+    variable = config.get("condition_type") == VAR_TYPE
     if prepared.train_type == "sdxl-finetune":
         tokens = config.get("max_token_length") or 75
         lengths = {"CLIP-L": tokens, "CLIP-bigG": tokens}
         tokenizer = f"CLIP-L / CLIP-bigG 各 {tokens} 个内容 token（{tokens // 75} × 77）"
+    elif variable:
+        lengths = {"Qwen3.5": config["q35_max_tokens"]}
+        tokenizer = f"Qwen3.5 上限 {config['q35_max_tokens']}（含 EOS），短文本保留 512 槽位，超限拒绝"
     else:
         lengths = {"Qwen3": config.get("qwen3_max_token_length", 512), "T5": config.get("t5_max_token_length", 512)}
         tokenizer = f"Qwen3 {lengths['Qwen3']} / T5 {lengths['T5']}"
@@ -182,7 +191,8 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         cache_summary += f"\n缓存目录 {cache_dir} · 训练时检查兼容性，通过后复用"
     values = {
         "train_type": prepared.train_type, "visit_plan_config": config["visit_plan_config"],
-        "token_lengths": lengths, "text_encoder_cache": "off", "latent_cache": latent,
+        "token_lengths": lengths, "text_encoder_cache": "singleton_unpadded_v1" if variable else "off",
+        "latent_cache": latent,
         "latent_cache_scope": "remaining_windows" if latent != "off" else None,
         "visit_latent_cache_dir": cache_dir,
         "train_batch_size": config.get("train_batch_size", 1), "world_size": len(prepared.gpu_ids or []) or 1,
@@ -260,11 +270,19 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
         if mixed.get("note"):
             lines.append(mixed["note"])
         source_line += "\n" + "\n".join(lines)
+    text_features = "冻结塔单条特征 E/H" if variable else "文本缓存 off"
+    if variable and inspection:
+        costs = inspection["step_costs"]
+        maxima = "、".join(str(r["max_M"]) for r in costs["per_rank"])
+        text_features += (
+            f" 已校验 · 含长文本的更新窗口 {costs['long_windows']} · 各卡最大宽度 {maxima}"
+            f"\n调度指纹 {inspection['schedule_fingerprint']} · 实际训练与显存未核验"
+        )
     values["summary"] = "\n".join((
         f"Visit Plan · {prepared.train_type} · 使用计划原文，不额外抽选、丢词或重复",
         f"计划指纹 {values['fingerprint'] or '未检查'}",
         source_line,
-        f"分词长度 {tokenizer} · 文本缓存 off · {cache_summary}",
+        f"分词长度 {tokenizer} · {text_features} · {cache_summary}",
         f"1 epoch 包含全部轮次 · {limit} · 每卡 batch {values['train_batch_size']} × "
         f"{values['world_size']} 卡 · 梯度累积 {values['gradient_accumulation_steps']}"
         f" · 名义有效 batch {values['nominal_effective_batch']}{admission}",
@@ -370,7 +388,8 @@ async def parameter_policy_metadata(request: Request):
         train_type = request.query_params.get("train_type")
         if not train_type:
             raise ValueError("Parameter Policy metadata requires train_type.")
-        data = parameter_policy_editor_metadata(str(train_type))
+        condition = request.query_params.get("condition_type", "legacy")
+        data = parameter_policy_editor_metadata(str(train_type), condition_type=condition)
     except (KeyError, TypeError, ValueError, RuntimeError) as exc:
         return APIResponseFail(message=str(exc), data={"stage": "parameter-policy-metadata"})
     return APIResponseSuccess(message="parameter policy metadata ready", data=data)
@@ -418,17 +437,34 @@ async def preflight_visit_plan(request: Request):
         validate_prepared_config(prepared, False)
         if not prepared.config.get("visit_plan_config"):
             raise ValueError("请先选择 Visit Plan 并填写 visit_plan_config。")
-        if prepared.runtime_blockers and len(prepared.gpu_ids or []) > 1:
+        variable = prepared.config.get("condition_type") == VAR_TYPE
+        if prepared.runtime_blockers and (variable or len(prepared.gpu_ids or []) > 1):
             raise ValueError("\n".join(prepared.runtime_blockers))
         from mikazuki.visit_plan import preflight
 
         payload = _prepared_payload(prepared)
         inputs = dict(prepared.config, world_size=payload["visit_plan"]["world_size"])
-        inspection = await run_in_threadpool(preflight, inputs, prepared.train_type, inspect_images=True)
+        if variable:
+            inspection = await _variable_preflight(prepared)
+        else:
+            inspection = await run_in_threadpool(preflight, inputs, prepared.train_type, inspect_images=True)
         payload["visit_plan"] = _visit_plan_preview(prepared, inspection)
     except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
         return APIResponseFail(message=str(exc), data={"stage": "visit-plan-preflight"})
     return APIResponseSuccess(message="Visit Plan 预检完成", data=payload)
+
+
+async def _variable_preflight(prepared) -> dict:
+    """Use the trainer's read-only checks with the exact unsaved GUI policy."""
+    from tools.anima_var_train import preflight
+
+    if prepared.trainer_file != VAR_TRAINER or prepared.train_type != "anima-finetune":
+        raise ValueError("可变长度模式必须使用 Anima 专用训练入口。")
+    path = prepared.config["parameter_policy_config"]
+    return await run_in_threadpool(
+        preflight, prepared.config, policy=json.loads(prepared.sidecars[path]),
+        world_size=len(prepared.gpu_ids or []) or 1,
+    )
 
 
 @router.post("/training/export")
@@ -456,9 +492,19 @@ async def rehydrate_training_config(request: Request):
         page_type, effective = decode_training_request(await request.body())
         if not page_type:
             raise ValueError("导入 Trainer TOML 时必须提供当前页面 train_type。")
+        if effective.get("format") == "dts-training-text-v1":
+            if (set(effective) != {"format", "kind", "text"} or not isinstance(effective["text"], str)
+                    or effective["kind"] not in ("json", "toml")):
+                raise ValueError("训练配置需要完整的 TOML 或 JSON 文件内容。")
+            text = effective["text"].removeprefix("\ufeff")
+            effective = decode_training_json(text.encode()) if effective["kind"] == "json" else toml.loads(text)
+            if not isinstance(effective, dict):
+                raise ValueError("导入的训练配置必须为 object。")
         sidecars = None
         if effective.get("format") == "dts-training-bundle-v1":
             bundle = effective
+            if VAR_FIELDS.intersection(bundle):
+                raise ValueError("训练包内的 Qwen3.5 参数只能保存在 Trainer TOML 中。")
             bundle_train_type = str(bundle.get("train_type") or "")
             bundle_backend = str(PAGE_BACKEND_MAP.get(bundle_train_type, bundle_train_type))
             page_backend = str(PAGE_BACKEND_MAP.get(str(page_type), str(page_type)))
@@ -509,15 +555,18 @@ async def create_toml_file(request: Request):
         launch_options = {}
         if component_start:
             validate_prepared_config(prepared, True, check_trainer=False)
-            if (prepared.train_type == "anima-finetune" and prepared.config.get("parameter_policy_config")
-                    and prepared.config.get("visit_plan_config") and len(prepared.gpu_ids or []) > 1):
-                # Check the manifest and mixed-source constraints before
-                # staging the trainer. Pixel inspection remains opt-in.
-                from mikazuki.visit_plan import preflight
-
-                await run_in_threadpool(preflight, prepared.config, prepared.train_type, inspect_images=False)
+            multi = (prepared.train_type == "anima-finetune" and prepared.config.get("parameter_policy_config")
+                     and prepared.config.get("visit_plan_config") and len(prepared.gpu_ids or []) > 1)
+            if multi:
                 launch_options["anima_ddp_world_size"] = len(prepared.gpu_ids)
-            prepare_runtime_trainer(prepared)
+            if prepared.config.get("condition_type") == VAR_TYPE:
+                await _variable_preflight(prepared)
+            else:
+                if multi:
+                    from mikazuki.visit_plan import preflight
+
+                    await run_in_threadpool(preflight, prepared.config, prepared.train_type, inspect_images=False)
+                prepare_runtime_trainer(prepared)
             validate_prepared_trainer(prepared)
             materialize_anima_launch_side_effects(prepared.config, prepared.train_type)
         else:

@@ -18,6 +18,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+from mikazuki.anima_var_config import VAR_FIELDS, VAR_TYPE
 from mikazuki.parameter_policy_admission import (
     ComponentAdmission,
     assess_component_training_admission,
@@ -42,21 +43,20 @@ REQUEST_FILE = ROOT / "mikazuki" / "training_request.py"
 REQUEST_TREE = ast.parse(
     REQUEST_FILE.read_text(encoding="utf-8"), filename=str(REQUEST_FILE),
 )
-decoder_node = next(
-    node for node in REQUEST_TREE.body
-    if isinstance(node, ast.FunctionDef)
-    and node.name == "decode_training_request"
-)
+request_functions = {
+    node.name: node for node in REQUEST_TREE.body if isinstance(node, ast.FunctionDef)
+}
 decoder_module = ast.Module(
     body=[ast.ImportFrom(
         module="__future__", names=[ast.alias(name="annotations")],
         level=0,
-    ), decoder_node],
+    ), request_functions["decode_training_json"], request_functions["decode_training_request"]],
     type_ignores=[],
 )
 ast.fix_missing_locations(decoder_module)
 _decoder_globals = {"json": json}
 exec(compile(decoder_module, str(REQUEST_FILE), "exec"), _decoder_globals)
+decode_training_json = _decoder_globals["decode_training_json"]
 decode_training_request = _decoder_globals["decode_training_request"]
 
 
@@ -131,9 +131,12 @@ def _api_function(name, **overrides):
     env = {
         "__builtins__": builtins.__dict__,
         "Request": object,
+        "VAR_TYPE": VAR_TYPE,
         "json": json,
         "os": os,
         "uuid": uuid,
+        "decode_training_json": decode_training_json,
+        "VAR_FIELDS": VAR_FIELDS,
         "decode_training_request": decode_training_request,
         "_decode_training_admission_request": _decode_v1,
         "RequestAdmissionIntent": RequestAdmissionIntent,
@@ -182,6 +185,8 @@ def _helper_function():
     ast.fix_missing_locations(module)
     env = {
         "json": json,
+        "decode_training_json": decode_training_json,
+        "VAR_FIELDS": VAR_FIELDS,
         "decode_training_request": decode_training_request,
         "RequestAdmissionIntent": RequestAdmissionIntent,
     }

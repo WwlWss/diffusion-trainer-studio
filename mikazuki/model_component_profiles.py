@@ -765,7 +765,7 @@ _ANIMA_NATIVE_PROFILE = ModelComponentProfile(
 def get_model_component_profile(train_type: str, *, condition_type: str = "legacy") -> ModelComponentProfile:
     key = str(train_type or "").strip().lower()
     if condition_type != "legacy":
-        if condition_type == NATIVE and key == "anima-finetune":
+        if condition_type in (NATIVE, "q35_native_var_v1") and key == "anima-finetune":
             return _ANIMA_NATIVE_PROFILE
         raise ValueError(f"Unsupported Component condition_type={condition_type!r} for {key!r}")
     profile = _PROFILES.get(key)

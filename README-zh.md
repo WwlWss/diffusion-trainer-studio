@@ -25,6 +25,7 @@ Diffusion Trainer Studio（DTS）是一套用于 LoRA 训练和全参微调的 W
 | 只训练部分 LoRA，给不同组件设不同学习率，或在同一次训练中搭配 Muon 和 AdamW | [Component 按组件训练](#component-按组件训练) |
 | 给一张图同时准备自然语言和标签，按 7∶3 抽取，只打乱标签 | [Multi-Caption 一图多提示词](#multi-caption-一图多提示词) |
 | 在 Anima、SDXL 全参训练中预排每张图展示几次、每次使用哪条原文，分桶和续训后保持对应关系 | [Visit Plan 逐次展示计划](docs/visit-plan.md) |
+| 在 Anima 2.9B 图文训练中使用冻结的 Qwen3.5，预检超过 512 token 的长提示 | [第一阶段可变文本长度 v1（实验性）](docs/anima-q35-variable-text.md) |
 
 [支持的模型](#主要训练工作流) · [安装与独立训练环境](#安装) · [启动 WebUI](#启动-webui)
 
