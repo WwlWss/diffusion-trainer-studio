@@ -24,6 +24,7 @@ from mikazuki.visit_plan import VisitPlan, _mixed_warnings
 from mikazuki.visit_plan_runtime import VisitDataset, _first
 
 from . import var_artifacts, var_checkpoint
+from .checkpoint_compat import checkpoint_runtime
 from .features import check_output, digest, fingerprint
 from .var_model import MASK_POLICY, NATIVE_VAR, VarFeatures
 from .var_schedule import costs, local_indices, make_schedule, scheduled_keys
@@ -70,12 +71,19 @@ class Task:
     resume: dict | None
 
     def report(self, emit=None):
+        from .var_features import storage_report
+
         s = self.schedule
         plan = s.plan
+        layout = self.store.layout
+        storage = storage_report(self.store.scan, layout, self.store.identity["dtype"],
+                                 table_verified=layout == "shared-e",
+                                 table_reused=True if layout == "shared-e" else None)
         result = dict(backend=BACKEND, fingerprint=plan.fingerprint, source_variant=plan.source_variant,
                       cycle_counts=list(plan.cycle_counts), total_visits=len(plan), budget=s.budget(),
                       schedule_fingerprint=s.fingerprint, images_checked=True, text_cache=NATIVE_VAR,
                       features_checked=True, feature_scan=self.store.scan, identity=self.identity,
+                      feature_layout=layout, feature_storage=storage,
                       step_costs=costs(s, self.store, emit=emit),
                       resume_window=self.resume["window"] if self.resume else 0,
                       training=None, hardware=None, weights_loaded=False)
@@ -111,7 +119,8 @@ def open_task(config, *, world_size, policy=None, migrate=False):
                         cap=cfg["q35_max_tokens"], eos=EOS, world_size=world_size, encoder_id=store.encoder_id,
                         features=store.digest, base_id=base_id, vae=_file(cfg, "vae"), adapter=adapter,
                         policy=fingerprint(canonical), plan=plan.fingerprint, schedule=s.fingerprint,
-                        settings={k: effective[k] for k in DEFAULTS}, runtime=_cache_key((NATIVE_VAR,)),
+                        settings={k: effective[k] for k in DEFAULTS},
+                        runtime=checkpoint_runtime(_cache_key((NATIVE_VAR,)), store.layout),
                         torch=str(torch.__version__))
         resume = var_checkpoint.validate_state(cfg["resume"], identity, s) if cfg.get("resume") else None
         yield Task(effective, canonical, s, store, identity, resume)

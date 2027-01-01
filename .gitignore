@@ -35,6 +35,7 @@ tests/*
 !tests/test_q35_*.py
 !tests/test_var_*.py
 !tests/var_*.py
+!tests/shared_e_fixture.py
 
 huggingface/hub/models*
 huggingface/hub/version_diffusers_cache.txt
