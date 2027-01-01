@@ -17,7 +17,9 @@ if __package__ in ("", None):
 
 from mikazuki.anima_conditioning import qwen_loader
 from mikazuki.anima_conditioning.local import single_process
-from mikazuki.anima_conditioning.var_features import FeatureStore, PreflightFailed, export_features
+from mikazuki.anima_conditioning.var_features import (
+    FeatureStore, PreflightFailed, export_features, storage_report,
+)
 from mikazuki.anima_conditioning.var_scan import check_plan
 from mikazuki.anima_conditioning.var_tokens import CAP, VariableEncoder, snapshot_tokenizer, validate_cap
 from mikazuki.visit_plan import VisitPlan
@@ -35,11 +37,14 @@ def _options(argv):
     parser.add_argument("--model", type=Path, help="local Base snapshot (check requires metadata only)")
     parser.add_argument("--cap", type=int, help="including EOS, default 2048")
     parser.add_argument("--manifest", type=Path, help="feature manifest file for extract or verify")
+    parser.add_argument("--layout", choices=("v1", "shared-e"),
+                        help="check/extract default to v1. Verify detects the layout unless explicitly required.")
     parser.add_argument("--config", type=Path, help="optional training TOML, enables image-aware scheduling")
     parser.add_argument("--world-size", type=int, default=1, help="budget topology for --config")
     parser.add_argument("--device")
     parser.add_argument("--embedding-device", choices=("cpu", "same"))
-    parser.add_argument("--dtype", choices=("bf16", "fp32"))
+    parser.add_argument("--dtype", choices=("bf16", "fp32"),
+                        help="check/extract precision, default bf16. Shared E requires bf16.")
     keys = [item.split("=", 1)[0] for item in argv if item.startswith("--")]
     if len(set(keys)) != len(keys):
         raise ValueError("duplicate CLI option")
@@ -48,8 +53,12 @@ def _options(argv):
         raise ValueError("use --model for check and extract only")
     if (args.action == "check") != (args.manifest is None):
         raise ValueError("use --manifest for extract and verify only")
-    if args.action != "extract" and (args.dtype or args.device or args.embedding_device):
-        raise ValueError("device and precision options are only for extraction")
+    if args.action != "extract" and (args.device or args.embedding_device):
+        raise ValueError("device options are only for extraction")
+    if args.action == "verify" and args.dtype:
+        raise ValueError("verify reads dtype from the manifest")
+    if args.layout == "shared-e" and args.dtype == "fp32":
+        raise ValueError("--layout shared-e requires --dtype bf16")
     if args.world_size < 1 or (not args.config and "--world-size" in keys):
         raise ValueError("--world-size must be positive and accompanied by --config")
     return args
@@ -104,10 +113,14 @@ def run(argv):
     args = _options(argv)
     single_process()
     cap, required = _budget(args)
+    layout = args.layout or "v1"
+    dtype = args.dtype or "bf16"
+    extraction = {}
     with VisitPlan(args.plan) as plan:
         if args.action == "verify":
-            with FeatureStore(args.manifest, plan, cap=cap, required=required) as store:
+            with FeatureStore(args.manifest, plan, cap=cap, required=required, layout=args.layout) as store:
                 header, scan = store.header, store.scan
+                layout, dtype = store.layout, store.identity["dtype"]
         else:
             tokenizer = snapshot_tokenizer(args.model, cap)
             if args.action == "check":
@@ -115,7 +128,6 @@ def run(argv):
                 if not scan["ok"]:
                     raise PreflightFailed(scan)
             else:
-                dtype = args.dtype or "bf16"
                 dest = args.manifest.resolve()
                 if (dest.is_relative_to(args.model.resolve()) or dest in (plan.path, plan.manifest)
                         or any(dest.is_relative_to(root) for root in plan.roots.values())):
@@ -131,13 +143,23 @@ def run(argv):
                         embedding_device=args.embedding_device or "cpu", dtype=dtype,
                     )
 
-                header = export_features(args.manifest, plan, tokenizer, factory, required=required)
+                header = export_features(args.manifest, plan, tokenizer, factory, required=required,
+                                         layout=layout, dtype=dtype, report=extraction)
                 if header["identity"]["dtype"] != dtype:
                     raise ValueError("existing immutable manifest uses another dtype")
                 if not loaded:
                     _verify_reuse(args.model, header["identity"])
                 scan = header["scan"]
-        result = dict(scan, action=args.action)
+        # Storage choices and this invocation's cache hits do not change the
+        # scanner's result or the immutable manifest and checkpoint digests.
+        shared = layout == "shared-e"
+        reused = True if shared and args.action == "verify" else extraction.get("table_reused")
+        result = dict(scan, action=args.action, layout=layout,
+                      storage=storage_report(scan, layout, dtype,
+                                             table_verified=shared and args.action != "check",
+                                             table_reused=reused))
+        if shared and args.action == "extract":
+            result["extraction"] = extraction
         if args.action != "check":
             result.update(encoder_id=header["encoder_id"], digest=header["digest"], dtype=header["identity"]["dtype"])
             result["verified"] = dict(scan["verified"], features=True)
