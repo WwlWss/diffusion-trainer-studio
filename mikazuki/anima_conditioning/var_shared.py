@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import torch
 
-from .features import fingerprint
+from .features import digest, fingerprint
 from .var_tokens import CAP, WEIGHTS_SHA256, WIDTH
 
 SCHEMA = "q35.visit_features.v2"
@@ -19,6 +19,14 @@ LAYOUT = "ids_i32_offsets_i32_h_bf16_shared_e_le_v2"
 ROWS = 248320
 TABLE_BYTES = ROWS * WIDTH * 2
 _CHUNK = 1024
+_ROW_BYTES = WIDTH * 2
+
+
+def _row_digests(data):
+    """Bind a private copy of each row to the bytes checked at open time."""
+    view = memoryview(data).cast("B")
+    return b"".join(sha256(view[i:i + _ROW_BYTES]).digest()
+                    for i in range(0, len(view), _ROW_BYTES))
 
 
 def check_layout(layout, dtype):
@@ -117,7 +125,7 @@ def _stream(weight, output=None):
     return h.hexdigest()
 
 
-def publish(directory, staging, encoder, encoder_id):
+def publish(directory, staging, encoder, encoder_id, *, check_library):
     """Under the build lock, stage, then publish without replacing existing content."""
     weight = encoder.native.table.weight
     if (not isinstance(weight, torch.Tensor) or weight.requires_grad or weight.dtype != torch.bfloat16
@@ -136,6 +144,7 @@ def publish(directory, staging, encoder, encoder_id):
     target = table_path(directory, table_id)
     check_path(target)
     reused = target.exists()
+    check_library(directory, encoder_id, table_id, reused)
     if not reused:
         if any(directory.glob(f"shared-e-{table_id}-*.sqlite")):
             raise ValueError("missing shared table for existing feature shards")
@@ -165,10 +174,16 @@ class Table:
             if not os.path.samestat(opened, info) or opened.st_size != TABLE_BYTES:
                 raise ValueError("shared embedding file changed")
             h = sha256()
-            for block in iter(lambda: stream.read(4 << 20), b""):
+            # An mmap sees in-place edits even if the writer preserves mtime.
+            # Use the same bytes for the full digest and a process-local 7.58 MiB
+            # row index. No new on-disk format or full table copy per worker.
+            checks = bytearray()
+            for block in iter(lambda: stream.read(_CHUNK * _ROW_BYTES), b""):
                 h.update(block)
+                checks.extend(_row_digests(block))
             if h.hexdigest() != desc["sha256"]:
                 raise ValueError("shared embedding checksum mismatch")
+            self._rows = np.frombuffer(checks, dtype=np.uint8).reshape(ROWS, 32)
             self._stamp = self._signature(opened)
             self._check()
             self._map = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
@@ -186,7 +201,19 @@ class Table:
         # Advanced indexing copies the requested rows, including duplicates,
         # before exposing writable tensor storage. Preserve even signed zero.
         view = np.ndarray((ROWS, WIDTH * 2), dtype=np.uint8, buffer=self._map)
-        return torch.from_numpy(view[ids.numpy()]).view(torch.bfloat16)
+        indices = ids.numpy()
+        rows = view[indices]
+        if _row_digests(rows) != self._rows[indices].tobytes():
+            raise ValueError("shared embedding row changed while open")
+        return torch.from_numpy(rows).view(torch.bfloat16)
+
+    def verify_publication(self, expected):
+        """Check all rows again just before exposing the manifest, after closing mmap."""
+        check_path(self.path)
+        self._check()
+        if digest(self.path) != expected:
+            raise ValueError("shared embedding checksum mismatch before publication")
+        self._check()
 
     def close(self):
         self._map.close()

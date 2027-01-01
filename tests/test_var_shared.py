@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 import json
+import mmap
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -141,6 +142,63 @@ class SharedArchive(unittest.TestCase):
 
     def setUp(self):
         self.plan = self.enterContext(VisitPlan(self.planfile))
+
+    def test_gather_matches_verified_rows_with_unchanged_file_stamp(self):
+        # A private mapping models stale/corrupt pages without ever modifying the archive.
+        with vf.FeatureStore(self.path, self.plan) as store:
+            row = store[1, 0]
+            offset = int(row["ids"][0]) * 2 * vt.WIDTH
+            with self.target.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_COPY) as view:
+                with patch.object(store._table, "_map", view):
+                    view[offset] ^= 1
+                    with self.assertRaisesRegex(ValueError, "shared embedding row changed"):
+                        store[1, 0]
+            self.assertEqual(vf._pack(store[1, 0]), vf._pack(row))
+
+    def test_gate_table_after_last_lookup_before_manifest_link(self):
+        path = self.path.with_name("late-table-change.json")
+        enc = encoder()
+        before = self.target.stat()
+        with self.target.open("rb") as src:
+            previous = src.read(1)
+        original = vf.write_json
+
+        def change(data):
+            with self.target.open("r+b") as f:
+                f.write(data)
+            os.utime(self.target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        def late(*args, **kwargs):
+            original(*args, **kwargs)
+            # Change even an unused row. Publication must cover the entire table.
+            change(bytes([previous[0] ^ 1]))
+
+        try:
+            with patch.object(vf, "write_json", late), self.assertRaisesRegex(ValueError, "shared embedding"):
+                vf.export_features(path, self.plan, enc.tokenizer, lambda: enc, layout="shared-e")
+            self.assertFalse(path.exists())
+            self.assertEqual(enc.calls, 0)
+        finally:
+            change(previous)
+
+    def test_incomplete_copy_cannot_recreate_shards_and_ledger(self):
+        index = vf._index_path(self.path, self.header["index_sha256"])
+        for keep_table in (True, False):
+            with self.subTest(keep_table=keep_table), TemporaryDirectory(dir=self.root) as d:
+                root = Path(d)
+                for old in (self.path, index):
+                    os.link(old, root / old.name)
+                if keep_table:
+                    os.link(self.target, root / self.target.name)
+                enc = encoder()
+                path = root / "second.json"
+                with self.assertRaisesRegex(ValueError, "existing feature index"):
+                    vf.export_features(path, self.plan, enc.tokenizer, lambda: enc, layout="shared-e")
+                self.assertFalse(path.exists())
+                self.assertEqual(enc.calls, 0)
+                self.assertFalse(list(root.glob("bindings-*.sqlite")))
+                self.assertFalse(list(root.glob("shared-e-*.sqlite")))
+                self.assertEqual((root / self.target.name).exists(), keep_table)
 
     def test_v1_v2_repack_and_empty_negative(self):
         self.assertEqual(self.old["identity"], self.header["identity"])

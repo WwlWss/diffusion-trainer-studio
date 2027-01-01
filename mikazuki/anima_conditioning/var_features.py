@@ -156,6 +156,25 @@ def _new_database(path):
         os.link(staged, path)
 
 
+def _check_library(directory, encoder_id, table_id, reused):
+    """Do not turn loss of both the ledger and shards into a fresh library."""
+    ledger = directory / f"bindings-{table_id}.sqlite"
+    var_shared.check_path(ledger)
+    if reused and ledger.is_file():
+        return
+    # The table can legitimately exist alone after an interrupted first build.
+    # An immutable index with a key from this namespace proves a prior export.
+    # Read at most one item per index, including when v1 and v2 coexist.
+    for index in directory.glob("index-*.sqlite"):
+        if not var_shared._hex(index.stem[6:]):
+            continue
+        var_shared.check_path(index)
+        with closing(_readonly(index)) as db:
+            item = db.execute("SELECT text_sha,ids_sha,n,key FROM items LIMIT 1").fetchone()
+        if item and _key(encoder_id, *item[:3], table_id) == item[3]:
+            raise ValueError("missing shared table or bindings for existing feature index")
+
+
 def _bindings(directory, table_id):
     """An independent commitment to every completed row, including interrupted builds."""
     path = directory / f"bindings-{table_id}.sqlite"
@@ -391,7 +410,7 @@ def export_features(manifest, plan, tokenizer, load_encoder, *, required=None, l
             with ExitStack() as resources:
                 if shared:
                     desc, table_id, usage["table_reused"] = var_shared.publish(
-                        manifest.parent, temp, encoder, encoder_id)
+                        manifest.parent, temp, encoder, encoder_id, check_library=_check_library)
                     table = var_shared.Table(manifest.parent, desc, table_id, encoder_id)
                     resources.callback(table.close)
                 db = resources.enter_context(closing(_writable(index)))
@@ -416,6 +435,8 @@ def export_features(manifest, plan, tokenizer, load_encoder, *, required=None, l
             else:
                 os.link(index, target)
             write_json(temp/"header", header)
+            if shared:
+                table.verify_publication(desc["sha256"])
             os.link(temp/"header", manifest)
             if report is not None:
                 report.update(usage)

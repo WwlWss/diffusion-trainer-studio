@@ -5,7 +5,7 @@ import unittest
 GROUPS = {
     "q35": {"tokens": 7},
     "storage": {"features": 10, "costs": 2},
-    "shared": {"shared": 14},
+    "shared": {"shared": 17},
     "shared_training": {"shared_training": 2},
     "model": {"model": 5},
     "migration": {"migration": 4},

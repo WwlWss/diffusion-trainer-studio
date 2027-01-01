@@ -5,8 +5,8 @@
 # of anima_runtime.py differ on LF and CRLF checkouts. Do not normalize them
 # or accept arbitrary earlier revisions. Staging still uses its actual key.
 _V1_EQUIVALENT = {
-    "b55fa5eef83ce2f1": "cbcf4de60f359486",  # LF, e8f55f2
-    "fd91467fa849ba61": "b9db96c07ef7535c",  # CRLF, e8f55f2
+    "f40a70d7bfc605fb": "cbcf4de60f359486",  # LF, e8f55f2
+    "86738973f1f3e115": "b9db96c07ef7535c",  # CRLF, e8f55f2
 }
 
 
