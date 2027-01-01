@@ -4,13 +4,15 @@ import unittest
 
 GROUPS = {
     "q35": {"tokens": 7},
-    "storage": {"features": 8, "costs": 2},
+    "storage": {"features": 10, "costs": 2},
+    "shared": {"shared": 18},
+    "shared_training": {"shared_training": 2},
     "model": {"model": 5},
-    "migration": {"migration": 4},
+    "migration": {"migration": 8, "archive": 4},
     "integration": {"integration": 1},
     "numerics": {"numerics": 1},
     "train": {"train": 8},
-    "gui": {"gui": 7},
+    "gui": {"gui": 8},
     "browser": {"browser": 1},
 }
 

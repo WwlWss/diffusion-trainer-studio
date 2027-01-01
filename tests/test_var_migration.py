@@ -1,6 +1,8 @@
 """B04. Run in a fresh DTS Python process with only synthetic weights."""
 
+import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -56,6 +58,90 @@ class Migration(unittest.TestCase):
 
     def migrate(self, source, dest, identity=None):
         return var_artifacts.migrate(self.am, source, dest, identity=identity or self.identity, base=self.base)
+
+    def test_staged_revalidates_the_materialized_root_before_imports(self):
+        from mikazuki import anima_runtime
+
+        root = self.root / "runtime"
+        tree = Path(self.am.__file__).resolve(strict=True).parents[1]
+        if os.name == "nt":
+            # A normal temporary directory and an NT extended path to the same tree.
+            spelling = str(tree)
+            if spelling.startswith("\\\\?\\"):
+                alias = Path(spelling[4:])
+            elif spelling.startswith("\\\\"):
+                alias = Path("\\\\?\\UNC\\" + spelling[2:])
+            else:
+                alias = Path("\\\\?\\" + spelling)
+        else:
+            link = self.root / "runtime-alias"
+            link.symlink_to(tree.parent, target_is_directory=True)
+            alias = link / tree.name
+        self.assertNotEqual(tree, alias)
+        self.assertTrue(tree.samefile(alias))
+        # Inject only the spelling returned by the materializer. Preserve the
+        # already imported real modules, the regular import and its origin guard.
+        with patch.object(anima_runtime, "materialize_anima_runtime_tree", return_value=alias):
+            self.assertIs(var_artifacts.staged(root), self.am)
+        self.assertNotIn(str(alias), sys.path)
+        self.assertIs(var_artifacts.staged(root), self.am)
+
+    def test_staged_rejects_a_different_directory_with_the_same_key(self):
+        from mikazuki import anima_runtime
+
+        tree = Path(self.am.__file__).resolve(strict=True).parents[1]
+        changed = self.root / "changed"
+        (changed / tree.name).mkdir(parents=True)
+        before = list(sys.path)
+        with patch.object(anima_runtime, "materialize_anima_runtime_tree", return_value=tree):
+            with self.assertRaisesRegex(RuntimeError, "directory identity"):
+                var_artifacts.staged(changed)
+        self.assertEqual(sys.path, before)
+
+    def test_staged_keeps_missing_and_foreign_modules_out(self):
+        from mikazuki import anima_runtime
+
+        tree = Path(self.am.__file__).resolve(strict=True).parents[1]
+        outside = self.root / "private-foreign-file.py"
+        outside.write_text("# outside the pinned runtime\n", encoding="utf-8")
+        origins = [(None, "missing"), (outside, "outside"), (tree / "absent.py", "unresolved")]
+        if os.name != "nt":
+            link = tree / "redirect.py"
+            link.symlink_to(outside)
+            self.addCleanup(link.unlink)
+            origins.append((link, "outside"))
+        for origin, reason in origins:
+            key = "library.pr79_probe"
+            module = SimpleNamespace(__file__=str(origin) if origin else None)
+            with self.subTest(reason=reason), patch.dict(sys.modules, {key: module}), \
+                    patch.object(anima_runtime, "materialize_anima_runtime_tree", return_value=tree):
+                with self.assertRaisesRegex(RuntimeError, "Conflicting sd-scripts imports") as cm:
+                    var_artifacts.staged(tree.parent)
+                message = str(cm.exception)
+                self.assertIn("module=" + key, message)
+                self.assertIn("reason=" + reason, message)
+                self.assertIn("phase=before", message)
+                self.assertNotIn(str(self.root), message)
+                self.assertNotIn(outside.name, message)
+                self.assertIs(sys.modules[key], module)
+
+    def test_staged_checks_modules_added_during_import(self):
+        import builtins
+
+        key = "library.pr79_late"
+        original = builtins.__import__
+
+        def observe(name, *args, **kwargs):
+            result = original(name, *args, **kwargs)
+            if name == "library":
+                sys.modules[key] = SimpleNamespace(__file__=None)
+            return result
+
+        with patch.dict(sys.modules), patch.object(builtins, "__import__", observe):
+            with self.assertRaisesRegex(RuntimeError, "Conflicting sd-scripts imports") as cm:
+                var_artifacts.staged(self.root / "runtime")
+            self.assertIn("phase=after", str(cm.exception))
+            self.assertIn("module=" + key, str(cm.exception))
 
     def test_lossless_aligned_handoff_and_checkpoint_reload(self):
         new = self.root / "new"

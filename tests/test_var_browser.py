@@ -21,6 +21,7 @@ from tools import anima_var_train
 class VariableBrowser(unittest.IsolatedAsyncioTestCase):
     async def test_switch_caps_export_restore_actual_selection_and_backend(self):
         from playwright.async_api import async_playwright, expect
+        from tests.test_var_gui import shared_config
         from tests.var_train_fixture import make_fixture, synthetic
 
         await load_schemas()
@@ -38,6 +39,7 @@ class VariableBrowser(unittest.IsolatedAsyncioTestCase):
                     patch.object(api, "run_prepared_train") as launch:
                 root = Path(temp)
                 path = make_fixture(root / "图文 验收")
+                shared = shared_config(path)
                 cli = anima_var_train.run(["--config_file", str(path), "--preflight", "--world-size", "2"])
                 async with async_playwright() as engine:
                     browser = await engine.chromium.launch()
@@ -83,7 +85,16 @@ class VariableBrowser(unittest.IsolatedAsyncioTestCase):
                         await page.route("**/*", restrict_to_loopback)
                         async with page.expect_response("**/training/preview"):
                             await page.goto(f"{base}/finetune/anima.html")
+                        await load(shared)
+                        async with page.expect_response("**/training/visit-plan/preflight") as checked:
+                            await page.get_by_role("button", name="预检 Visit Plan（不启动训练）").click()
+                        plan = (await success(await checked.value))["visit_plan"]
+                        self.assertEqual(plan["feature_layout"], "shared-e")
+                        self.assertTrue(plan["feature_storage"]["table_verified"])
+                        await expect(page.locator("body")).to_contain_text("特征布局 shared-e")
+                        await expect(page.locator("body")).to_contain_text("已有归档 20 次")
                         await load(path)
+                        await expect(page.locator("body")).not_to_contain_text("特征布局 shared-e")
                         await expect(field("q35_max_tokens").locator("input").first).to_have_value("2048")
                         await expect(page.locator("body")).to_contain_text("上限含 EOS")
                         await expect(field("qwen3")).to_have_count(0)
@@ -103,6 +114,7 @@ class VariableBrowser(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(plan["identity"]["world_size"], 2)
                         self.assertTrue(plan["features_checked"])
                         self.assertGreater(plan["step_costs"]["long_windows"], 0)
+                        await expect(page.locator("body")).to_contain_text("特征布局 v1")
                         await expect(page.locator("body")).to_contain_text("各卡最大宽度")
                         async with page.expect_response("**/training/preview") as edited:
                             await field("q35_max_tokens").locator("input").first.fill("1024")

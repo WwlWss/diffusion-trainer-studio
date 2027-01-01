@@ -164,6 +164,39 @@ def _prepared_parameter_policy_preview(prepared) -> dict | None:
     )
 
 
+def _feature_storage_summary(storage: dict) -> str:
+    """Display alternate scopes of the same archive, never add them together."""
+    def size(value):
+        for unit in ("B", "KiB", "MiB", "GiB"):
+            if value < 1024:
+                return f"{value:.2f} {unit}"
+            value /= 1024
+        return f"{value:.2f} TiB"
+
+    archive = storage.get("archive_budget", storage["budget"])
+    lines = [f"特征布局 {storage['layout']} · {storage['dtype'].upper()} · 复用已发布清单"]
+    if storage["table_verified"]:
+        lines.append(f"共享词表已校验 · 每个范围均只计一份 {size(archive['table_bytes'])}")
+    scope = " · ".join(
+        f"{label} {row['visits']} 次 / {size(row['steady_bytes'])}"
+        for label, row in (("完整计划", storage["full"]), ("当前预算", storage["budget"]), ("已有归档", archive))
+    )
+    lines.append(f"容量估算（各范围独立） · {scope}")
+    lines.append(
+        f"已有归档去重后 {archive['unique']} 条 · {archive['unique_positions']} 个有效位置"
+        f" · H {size(archive['h_bytes'])} · ID、偏移和索引 {size(archive['ids_offsets_and_index'])}"
+    )
+    if storage["layout"] == "shared-e":
+        delta = archive["saved_bytes"]
+        lines.append(f"含共享词表，较同范围新建 v1 预计{'节省' if delta >= 0 else '增加'} {size(abs(delta))}")
+    else:
+        lines[-1] += f" · E {size(archive['e_bytes'])}"
+    lines.append(
+        f"重建该归档另估临时空间 {size(archive['temporary_bytes'])} · 余量 {size(archive['reserve_bytes'])}"
+    )
+    return "\n".join(lines)
+
+
 def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
     """Summarize effective options. Only explicit preflight reads the plan."""
     config = prepared.config
@@ -278,6 +311,8 @@ def _visit_plan_preview(prepared, inspection: dict | None = None) -> dict:
             f" 已校验 · 含长文本的更新窗口 {costs['long_windows']} · 各卡最大宽度 {maxima}"
             f"\n调度指纹 {inspection['schedule_fingerprint']} · 实际训练与显存未核验"
         )
+        if "feature_storage" in inspection:
+            text_features += "\n" + _feature_storage_summary(inspection["feature_storage"])
     values["summary"] = "\n".join((
         f"Visit Plan · {prepared.train_type} · 使用计划原文，不额外抽选、丢词或重复",
         f"计划指纹 {values['fingerprint'] or '未检查'}",

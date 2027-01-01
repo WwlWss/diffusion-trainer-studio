@@ -257,6 +257,81 @@ class StageOne(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cli.run(["check", *argv, *model_args, *extra])
 
+    def test_cli_shared_e_estimates_and_invalid_options_do_not_touch_weights_or_images(self):
+        plan = self.plan(["abc", "abc", "中\n文"])
+        before = sorted(self.root.rglob("*"))
+        argv = ["--plan", str(plan.manifest), "--model", "metadata"]
+        shared = ["--layout", "shared-e"]
+        with patch.object(VisitPlan, "locate", side_effect=AssertionError), \
+                patch.object(cli, "snapshot_tokenizer", return_value=synthetic_encoder().tokenizer) as tokenize, \
+                patch.object(cli.qwen_loader, "_weight_files", side_effect=AssertionError), \
+                patch.object(cli.VariableEncoder, "from_local", side_effect=AssertionError):
+            for args in (["check", *shared, "--dtype", "fp32"],
+                         ["extract", *shared, "--dtype", "fp32", "--manifest", str(self.manifest)],
+                         ["check", *shared, "--layout=v1"], ["check", "--layout=unknown"]):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    cli.run([*args, *argv])
+            tokenize.assert_not_called()
+            default = cli.run(["check", *argv])
+            self.assertEqual(default["layout"], "v1")
+            fp32 = cli.run(["check", *argv, "--dtype", "fp32"])
+            self.assertEqual(fp32["storage"]["full"]["h_bytes"], 8 * 2560 * 4)
+            estimate = cli.run(["check", *argv, *shared])
+            self.assertEqual(estimate["full"], default["full"])
+            self.assertIsNone(estimate["verified"]["features"])
+            self.assertNotIn("extraction", estimate)
+            storage = estimate["storage"]
+            self.assertFalse(storage["table_verified"])
+            self.assertIsNone(storage["table_reused"])
+            self.assertEqual(storage["budget"], storage["full"])
+            scope = storage["full"]
+            self.assertEqual((scope["visits"], scope["unique"], scope["unique_positions"]), (3, 2, 8))
+            self.assertEqual(scope["h_bytes"], 8 * 2560 * 2)
+            self.assertEqual(scope["table_bytes"], 248320 * 2560 * 2)
+            self.assertEqual(scope["saved_bytes"], scope["h_bytes"] - scope["table_bytes"])
+            self.assertLess(scope["saved_bytes"], 0)
+        self.assertEqual(before, sorted(self.root.rglob("*")))
+
+    def test_cli_shared_e_publish_retry_verify_and_layout_conflict(self):
+        from tests.shared_e_fixture import encoder
+
+        plan = self.plan(["a", "a", "b" * 512])
+        archive = ["--manifest", str(self.manifest), "--plan", str(plan.manifest)]
+        extract = ["extract", *archive, "--model", "snapshot"]
+        verify = ["verify", *archive]
+        shared = ["--layout", "shared-e"]
+        enc = encoder()
+        with patch.object(cli, "snapshot_tokenizer", return_value=enc.tokenizer), \
+                patch.object(cli.VariableEncoder, "from_local", return_value=enc) as load, \
+                patch.object(cli, "_verify_reuse") as retry:
+            first = cli.run([*extract, *shared])
+            before = self.manifest.read_bytes()
+            self.assertEqual(first["layout"], "shared-e")
+            self.assertTrue(first["storage"]["table_verified"])
+            self.assertFalse(first["storage"]["table_reused"])
+            self.assertEqual(first["extraction"]["rows_written"], 2)
+            self.assertEqual(first["extraction"]["rows_reused"], 0)
+            for conflict in (extract, [*extract, "--layout=v1"], [*verify, "--layout=v1"]):
+                with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "layout"):
+                    cli.run(conflict)
+            second = cli.run([*extract, *shared])
+            self.assertTrue(second["extraction"]["manifest_reused"])
+            self.assertTrue(second["storage"]["table_reused"])
+            self.assertEqual(second["storage"]["budget"]["new_table_bytes"], 0)
+            self.assertEqual(second["extraction"]["rows_written"], 0)
+            self.assertEqual(second["extraction"]["rows_reused"], 2)
+            self.assertEqual(second["digest"], first["digest"])
+            retry.assert_called_once()
+            load.assert_called_once()
+        with patch.object(cli, "snapshot_tokenizer", side_effect=AssertionError), \
+                patch.object(cli.VariableEncoder, "from_local", side_effect=AssertionError):
+            auto = cli.run(verify)
+            self.assertEqual(cli.run([*verify, *shared]), auto)
+            self.assertEqual(auto["layout"], "shared-e")
+            self.assertEqual(auto["digest"], first["digest"])
+            self.assertTrue(auto["storage"]["table_verified"])
+        self.assertEqual(self.manifest.read_bytes(), before)
+
     def test_cli_retry_requires_same_weights_index_runtime_and_dtype(self):
         model = self.root / "snapshot"
         model.mkdir()

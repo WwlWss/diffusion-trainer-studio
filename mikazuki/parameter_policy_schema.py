@@ -194,7 +194,7 @@ def _anima_condition_editor(base: str, legacy: str) -> str:
                 q35_adapter_manifest: Schema.string().role("filepicker", {{ type: "file" }})
                     .description("选择从已对齐 Stage 0 迁移的可变长度 Adapter 清单。"),
                 q35_feature_manifest: Schema.string().role("filepicker", {{ type: "file" }})
-                    .description("请在独立环境用冻结的 Qwen3.5-4B-Base 单条无填充提取 E/H，再选择特征清单。停用原 Qwen3、T5 与旧文本缓存。")
+                    .description("请在独立环境用冻结的 Qwen3.5-4B-Base 单条无填充提取 E/H，再选择特征清单。预检自动识别 v1 或 shared-e。共享词表属于模型权重，请留在本机。停用原 Qwen3、T5 与旧文本缓存。")
             }}).description("第一阶段可变文本长度（实验性）。优化器与学习率由 Component 管理，自动停用旧保存、元数据和外部日志选项。output_dir 必须选择 Git 仓库外的目录。按步及唯一一轮结束时保存完整 FP32 权重与续训状态。")]),
             Schema.object({{}})
         ]),

@@ -17,19 +17,48 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "manifest.json"
 
 
+def _check_origins(tree, phase):
+    for name, module in tuple(sys.modules.items()):
+        if name != "library" and not name.startswith("library."):
+            continue
+        path = getattr(module, "__file__", None)
+        reason = "missing"
+        if path:
+            try:
+                origin = Path(path).resolve(strict=True)
+                if origin.is_relative_to(tree) and origin.is_file():
+                    continue
+                reason = "outside" if not origin.is_relative_to(tree) else "not_file"
+            except (OSError, RuntimeError, TypeError, ValueError):
+                reason = "unresolved"
+        # DDP propagates this exception across ranks. Do not include local paths.
+        label = name if all(part.isidentifier() for part in name.split(".")) else "library.<other>"
+        loader = type(getattr(module, "__loader__", None)).__name__
+        extended = str(path).startswith("\\\\?\\")
+        raise RuntimeError(
+            f"Conflicting sd-scripts imports. phase={phase} module={label} reason={reason} "
+            f"loader={loader} source_extended={extended} tree={tree.name}. "
+            "Run the variable trainer in a new process."
+        )
+
+
 def staged(cache):
     """Each process uses exactly one pinned set of Anima modules."""
-    from mikazuki.anima_runtime import materialize_anima_runtime_tree
+    from mikazuki.anima_runtime import _CACHE_ROOT, materialize_anima_runtime_tree
 
-    tree = materialize_anima_runtime_tree((NATIVE_VAR,), ROOT / "sd-scripts", cache)
-    for name, module in tuple(sys.modules.items()):
-        if name == "library" or name.startswith("library."):
-            path = getattr(module, "__file__", None)
-            if not path or not Path(path).resolve().is_relative_to(tree):
-                raise RuntimeError("Conflicting sd-scripts imports. Run the variable trainer in a new process.")
+    published = materialize_anima_runtime_tree((NATIVE_VAR,), ROOT / "sd-scripts", cache)
+    # On Windows a non-strict resolve concurrent with parent creation can retain
+    # an extended path prefix. Re-open the original spelling once the root exists.
+    # Confirm the published directory identity before using the new spelling.
+    root = _CACHE_ROOT if cache is None else Path(cache)
+    tree = root.resolve(strict=True) / published.name
+    if tree.resolve(strict=True) != tree or not tree.samefile(published):
+        raise RuntimeError("Staged sd-scripts directory identity changed during publication.")
+    _check_origins(tree, "before")
     if str(tree) not in sys.path:
         sys.path.insert(0, str(tree))
     from library import anima_models as am
+    _check_origins(tree, "after")
     return am
 
 

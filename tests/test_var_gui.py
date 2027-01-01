@@ -1,4 +1,4 @@
-"""Variable Anima host contracts. No model, process, GPU or config writes."""
+"""Variable Anima host contracts on temporary plans. No model load or launch."""
 from __future__ import annotations
 
 import json
@@ -37,6 +37,23 @@ def host_inspection(config, *, policy, world_size):
                 step_costs=dict(per_rank=[dict(max_M=513)] * world_size, long_windows=1))
 
 
+def shared_config(path):
+    """Publish the same plan as a full shared archive, then select a small training budget."""
+    from mikazuki.anima_conditioning.var_features import export_features
+    from mikazuki.visit_plan import VisitPlan
+    from tests.shared_e_fixture import encoder
+
+    config = toml.load(path)
+    manifest = path.with_name("shared.json")
+    enc = encoder()
+    with VisitPlan(config["visit_plan_config"]) as plan:
+        export_features(manifest, plan, enc.tokenizer, lambda: enc, layout="shared-e")
+    config.update(q35_feature_manifest=str(manifest), max_train_steps=1)
+    target = path.with_name("shared.toml")
+    target.write_text(toml.dumps(config), encoding="utf-8")
+    return target
+
+
 class VariableHost(unittest.TestCase):
     def success(self, handler, raw):
         result = request(handler, BACKEND, raw)
@@ -60,10 +77,45 @@ class VariableHost(unittest.TestCase):
                 for key, value in cli.items():
                     self.assertEqual(web["visit_plan"][key], value, key)
                 self.assertTrue(cli["features_checked"])
+                self.assertEqual(cli["feature_layout"], "v1")
+                self.assertIn("特征布局 v1", web["visit_plan"]["summary"])
                 self.assertFalse(cli["weights_loaded"])
                 self.assertEqual(cli["identity"]["world_size"], world)
                 self.assertGreater(cli["step_costs"]["long_windows"], 0)
                 self.assertEqual(files, set(path.parent.rglob("*")))
+            launch.assert_not_called()
+
+    def test_shared_e_preflight_shows_archive_and_subset_without_training_options(self):
+        from tests.var_train_fixture import make_fixture, synthetic
+        from tools import anima_var_features
+
+        with TemporaryDirectory() as tmp, synthetic(), patch.object(api, "materialize_sidecars"), \
+                patch.object(api, "run_prepared_train") as launch:
+            original = make_fixture(Path(tmp) / "离线 验收")
+            path = shared_config(original)
+            config = toml.load(path)
+            before = {p: p.stat().st_mtime_ns for p in path.parent.rglob("*") if p.is_file()}
+            gui = self.success(api.rehydrate_training_config, config)["gui_state"]
+            preview = self.success(api.preview_training_config, gui)
+            self.assertNotIn("feature_storage", preview["visit_plan"])
+            self.assertNotIn("feature_layout", preview["effective_config"])
+            web = self.success(api.preflight_visit_plan, gui)["visit_plan"]
+            cli = anima_var_train.run(["--config_file", str(path), "--preflight"])
+            verify = anima_var_features.run(["verify", "--plan", config["visit_plan_config"],
+                                             "--manifest", config["q35_feature_manifest"], "--config", str(path)])
+            self.assertEqual(web["feature_layout"], "shared-e")
+            storage = web["feature_storage"]
+            self.assertEqual(storage, cli["feature_storage"])
+            self.assertEqual(storage, verify["storage"])
+            self.assertTrue(storage["table_verified"])
+            self.assertTrue(storage["table_reused"])
+            self.assertEqual(storage["budget"]["new_table_bytes"], 0)
+            self.assertEqual(storage["full"], storage["archive_budget"])
+            self.assertEqual((storage["full"]["visits"], storage["budget"]["visits"]), (20, 4))
+            self.assertLess(storage["budget"]["saved_bytes"], 0)
+            for msg in ("特征布局 shared-e", "共享词表已校验", "当前预算 4 次", "已有归档 20 次", "预计增加"):
+                self.assertIn(msg, web["summary"])
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in path.parent.rglob("*") if p.is_file()})
             launch.assert_not_called()
 
     def test_effective_toml_bundle_cli_round_trip_and_detached_gpu_selection(self):
