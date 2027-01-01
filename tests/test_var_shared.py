@@ -7,6 +7,7 @@ import mmap
 import multiprocessing as mp
 import os
 from pathlib import Path
+from shutil import copy2
 import pickle
 import sqlite3
 import struct
@@ -199,6 +200,55 @@ class SharedArchive(unittest.TestCase):
                 self.assertFalse(list(root.glob("bindings-*.sqlite")))
                 self.assertFalse(list(root.glob("shared-e-*.sqlite")))
                 self.assertEqual((root / self.target.name).exists(), keep_table)
+
+    def test_stale_bindings_and_shard_cannot_repair_a_later_index(self):
+        # Restore a genuine older database snapshot with a newer index and
+        # manifest. Even the *names* of all the files can match a good backup.
+        with TemporaryDirectory(dir=self.root) as tmp:
+            root = Path(tmp)
+            good, stale = root / "current", root / "older"
+            for folder in (good, stale):
+                folder.mkdir()
+                os.link(self.target, folder / self.target.name)
+            enc = encoder()
+            table_id = self.header["table_id"]
+
+            def tag(text):
+                token = enc.tokenizer.tokenize(text)
+                return vf._key(self.header["encoder_id"], sha256(text.encode()).hexdigest(),
+                               token.ids_sha256, token.length, table_id)[0]
+
+            # Select an unseen caption in an existing shard on every platform.
+            first = "snapshot first"
+            shard = tag(first)
+            later = next(s for i in range(4096) if tag(s := f"snapshot later {i}") == shard)
+            pa, pb, pc = [root / name for name in ("a", "b", "c")]
+            for d in (pa, pb, pc):
+                d.mkdir()
+            with VisitPlan(mixed(pa, [first])) as a, VisitPlan(mixed(pb, [first, later])) as b, \
+                    VisitPlan(mixed(pc, [later, first])) as c:
+                vf.export_features(good / "a.json", a, enc.tokenizer, lambda: enc, layout="shared-e")
+                for path in good.iterdir():
+                    if path != good / self.target.name:
+                        copy2(path, stale / path.name)
+                h = vf.export_features(good / "b.json", b, enc.tokenizer, lambda: enc, layout="shared-e")
+                self.assertEqual(enc.calls, 2)
+                for path in (good / "b.json", vf._index_path(good / "b.json", h["index_sha256"])):
+                    copy2(path, stale / path.name)
+                self.assertEqual({p.name for p in stale.iterdir()}, {p.name for p in good.iterdir()})
+                with self.assertRaisesRegex(ValueError, "feature read"):
+                    vf.FeatureStore(stale / "b.json", b)
+
+                def snapshot():
+                    return {p.name: vf.digest(p) for p in stale.iterdir() if p.suffix != ".bf16"}
+
+                before = snapshot()
+                dest = stale / "c.json"
+                with self.assertRaisesRegex(ValueError, "existing feature index"):
+                    vf.export_features(dest, c, enc.tokenizer, lambda: enc, layout="shared-e")
+                self.assertEqual(enc.calls, 2)
+                self.assertFalse(dest.exists())
+                self.assertEqual(snapshot(), before)
 
     def test_v1_v2_repack_and_empty_negative(self):
         self.assertEqual(self.old["identity"], self.header["identity"])

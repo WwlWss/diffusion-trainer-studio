@@ -156,6 +156,13 @@ def _new_database(path):
         os.link(staged, path)
 
 
+def _prior_indexes(directory):
+    for path in directory.glob("index-*.sqlite"):
+        if var_shared._hex(path.stem[6:]):
+            var_shared.check_path(path)
+            yield path
+
+
 def _check_library(directory, encoder_id, table_id, reused):
     """Do not turn loss of both the ledger and shards into a fresh library."""
     ledger = directory / f"bindings-{table_id}.sqlite"
@@ -165,10 +172,7 @@ def _check_library(directory, encoder_id, table_id, reused):
     # The table can legitimately exist alone after an interrupted first build.
     # An immutable index with a key from this namespace proves a prior export.
     # Read at most one item per index, including when v1 and v2 coexist.
-    for index in directory.glob("index-*.sqlite"):
-        if not var_shared._hex(index.stem[6:]):
-            continue
-        var_shared.check_path(index)
+    for index in _prior_indexes(directory):
         with closing(_readonly(index)) as db:
             item = db.execute("SELECT text_sha,ids_sha,n,key FROM items LIMIT 1").fetchone()
         if item and _key(encoder_id, *item[:3], table_id) == item[3]:
@@ -196,8 +200,33 @@ class _Shards:
         self.table_id = table_id
         self.opened = {}
         self.bindings = _bindings(directory, table_id) if write and table_id is not None else None
+        self._prior = None
+        self._readers = {}
 
-    def _db(self, key):
+    def _guard_miss(self, text_sha, key):
+        """Older shards and bindings can agree yet predate a surviving index."""
+        if not var_shared._hex(text_sha):
+            raise ValueError("expected text digest on shared feature miss")
+        if self._prior is None:
+            # The directory writer lock covers this entire export. Do not
+            # scan old payloads, or touch any indexes on ordinary row hits.
+            self._prior = tuple(_prior_indexes(self.directory))
+        for index in self._prior:
+            # Bound the number of retained handles even with many old plans.
+            # items is keyed by text_sha. The physical key also binds the
+            # layout, encoder and embedding table, so other stores can coexist.
+            query = "SELECT 1 FROM items WHERE text_sha=? AND key=?"
+            if index not in self._readers and len(self._readers) < 16:
+                self._readers[index] = _readonly(index)
+            if index in self._readers:
+                found = self._readers[index].execute(query, (text_sha, key)).fetchone()
+            else:
+                with closing(_readonly(index)) as db:
+                    found = db.execute(query, (text_sha, key)).fetchone()
+            if found:
+                raise ValueError("missing shared feature referenced by existing feature index")
+
+    def _db(self, key, text_sha=None):
         tag = key[0]
         if tag not in self.opened:
             path = self.directory / f"features-{self.encoder_id}-{tag}.sqlite"
@@ -209,6 +238,8 @@ class _Shards:
                         prior = ledger.execute("SELECT 1 FROM shards WHERE tag=?", (tag,)).fetchone()
                     if prior:
                         raise ValueError("missing published shared feature shard")
+                    # A stale ledger might not list this shard yet.
+                    self._guard_miss(text_sha, key)
                     with _new_database(path) as db:
                         db.execute("CREATE TABLE records (key TEXT PRIMARY KEY, content TEXT NOT NULL, "
                                    "payload BLOB NOT NULL)")
@@ -240,9 +271,13 @@ class _Shards:
         for db in self.opened.values():
             db.close()
         self.opened.clear()
+        for db in self._readers.values():
+            db.close()
+        self._readers.clear()
+        self._prior = None
 
-    def fetch(self, key, size, expected=None):
-        db = self._db(key)
+    def fetch(self, key, size, expected=None, *, text_sha=None):
+        db = self._db(key, text_sha)
         # Never materialize a malformed, arbitrarily large BLOB.
         row = db.execute("SELECT content, length(payload), CASE WHEN length(payload)=? THEN payload END "
                          "FROM records WHERE key=?", (size, key)).fetchone()
@@ -252,6 +287,8 @@ class _Shards:
                     sealed is not None and (not isinstance(sealed[0], bytes) or sealed[0].hex() != row[0])):
                 raise ValueError("shared feature binding mismatch")
         if row is None and self.write:
+            if self.bindings is not None:
+                self._guard_miss(text_sha, key)
             return None
         if (row is None or row[1] != size or not isinstance(row[2], bytes) or len(row[2]) != size
                 or row[0] != _content(key, row[2]) or (expected is not None and row[0] != expected)):
@@ -312,7 +349,7 @@ def _index(db, cache, plan, encoder, flags, encoder_id, dtype, table, usage):
         shared = table is not None
         e_start, h_start, size = _layout(length, dtype, shared)
         try:
-            cached = cache.fetch(key, size)
+            cached = cache.fetch(key, size, text_sha=text_sha)
             if cached is None:
                 row = encoder.encode(visit.caption, key=visit.id)
                 _validate(row, visit.caption, dtype, ids_sha, length)
