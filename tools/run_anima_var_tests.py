@@ -8,7 +8,7 @@ GROUPS = {
     "shared": {"shared": 18},
     "shared_training": {"shared_training": 2},
     "model": {"model": 5},
-    "migration": {"migration": 4},
+    "migration": {"migration": 8, "archive": 4},
     "integration": {"integration": 1},
     "numerics": {"numerics": 1},
     "train": {"train": 8},

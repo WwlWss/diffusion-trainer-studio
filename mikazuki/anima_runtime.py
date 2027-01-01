@@ -312,6 +312,22 @@ def materialize_anima_runtime_tree(
         return _stage_tree(target, source, features)
 
 
+def _write_pinned_archive(source: Path, archive: Path, features: tuple[str, ...]) -> None:
+    # Windows may spell a cold cache root with an extended path prefix.
+    # Give Git the open binary handle so it never has to parse that output path.
+    cmd = ["git", "-C", str(source), "archive", "--format=tar", qwen_patch.EXPECTED_SD_SCRIPTS_HEAD]
+    if NATIVE in features or _VARIABLE in features:
+        cmd += ["--", ".", ":(exclude)configs"]
+    with archive.open("xb") as stream:
+        completed = subprocess.run(cmd, stdout=stream, stderr=subprocess.PIPE)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"Unable to archive pinned sd-scripts source (git exit {completed.returncode}): "
+            + (detail or "git archive failed")
+        )
+
+
 def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
     if _is_valid_materialized_tree(target, features):
         return target
@@ -323,26 +339,7 @@ def _stage_tree(target: Path, source: Path, features: tuple[str, ...]) -> Path:
     try:
         temp.mkdir(parents=True, exist_ok=False)
         archive = temp / ".pinned-source.tar"
-        completed = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "archive",
-                "--format=tar",
-                "--output",
-                str(archive),
-                qwen_patch.EXPECTED_SD_SCRIPTS_HEAD,
-                *(["--", ".", ":(exclude)configs"] if NATIVE in features or _VARIABLE in features else []),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError(
-                "Unable to archive pinned sd-scripts source: "
-                + (completed.stderr.strip() or completed.stdout.strip() or "git archive failed")
-            )
+        _write_pinned_archive(source, archive, features)
         with tarfile.open(archive, "r") as tf:
             tf.extractall(temp)
         archive.unlink(missing_ok=True)
