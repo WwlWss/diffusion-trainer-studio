@@ -17,6 +17,7 @@ on:
       - "tools/run_anima_var_tests.py"
       - "tests/test_var_*.py"
       - "tests/var_*.py"
+      - "tests/shared_e_fixture.py"
       - "tests/anima_ddp*.py"
       - "tests/test_q35_*.py"
       - "docs/anima-q35-*.md"
@@ -94,6 +95,7 @@ jobs:
         shell: bash
         run: |
           python -B -m tools.run_anima_var_tests storage
+          python -B -m tools.run_anima_var_tests shared
           python -B -m tools.run_anima_var_tests model
           python -B -m tools.run_anima_var_tests migration
       - name: Check Component updates, native Gloo and cross-process recovery
@@ -104,3 +106,4 @@ jobs:
           python -B -m tools.run_anima_var_tests integration
           python -B -m tools.run_anima_var_tests numerics
           python -B -m tools.run_anima_var_tests train
+          python -B -m tools.run_anima_var_tests shared_training
